@@ -59,6 +59,13 @@ type Config struct {
 	// Rỗng = cho phép mọi host công cộng (loopback/link-local vẫn luôn bị chặn).
 	CameraHostAllowlist []*net.IPNet
 
+	// MediaPublicScheme là scheme browser dùng để tới media edge.
+	// POC chạy http; production PHẢI là https (token nằm trong query string).
+	MediaPublicScheme string
+
+	// LiveURLTTL là hạn của signed URL xem trực tiếp.
+	LiveURLTTL time.Duration
+
 	// Vận hành
 	ShutdownTimeout time.Duration
 }
@@ -151,10 +158,32 @@ func Load() (*Config, error) {
 	}
 	cfg.CameraHostAllowlist = nets
 
+	// --- Scheme public ---
+	cfg.MediaPublicScheme = envDefault("MEDIA_PUBLIC_SCHEME", "http")
+	if cfg.MediaPublicScheme != "http" && cfg.MediaPublicScheme != "https" {
+		problems = append(problems, fmt.Sprintf(
+			"MEDIA_PUBLIC_SCHEME phải là http hoặc https, nhận %q", cfg.MediaPublicScheme))
+	}
+
+	// --- TTL signed URL ---
+	ttl, err := parseDurationDefault("LIVE_URL_TTL", 5*time.Minute)
+	if err != nil {
+		problems = append(problems, err.Error())
+	}
+	if ttl <= 0 || ttl > time.Hour {
+		problems = append(problems, fmt.Sprintf(
+			"LIVE_URL_TTL phải trong khoảng (0, 1h], nhận %s: TTL dài làm cửa sổ "+
+				"phát lại token rộng ra tương ứng", ttl))
+	}
+	cfg.LiveURLTTL = ttl
+
 	// --- Shutdown timeout ---
 	d, err := parseDurationDefault("SHUTDOWN_TIMEOUT", 15*time.Second)
 	if err != nil {
 		problems = append(problems, err.Error())
+	}
+	if d <= 0 {
+		problems = append(problems, fmt.Sprintf("SHUTDOWN_TIMEOUT phải dương, nhận %s", d))
 	}
 	cfg.ShutdownTimeout = d
 

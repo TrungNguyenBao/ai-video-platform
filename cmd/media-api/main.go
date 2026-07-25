@@ -29,6 +29,7 @@ import (
 	"github.com/ai-retail/ai-video-platform/auth"
 	"github.com/ai-retail/ai-video-platform/config"
 	"github.com/ai-retail/ai-video-platform/gateway"
+	"github.com/ai-retail/ai-video-platform/live"
 	"github.com/ai-retail/ai-video-platform/metadata"
 	"github.com/ai-retail/ai-video-platform/monitoring"
 	"github.com/ai-retail/ai-video-platform/storage"
@@ -107,9 +108,20 @@ func run() error {
 		"camera_allowlist_cidrs", len(cfg.CameraHostAllowlist),
 	)
 
+	signer, err := auth.NewSignedURLSigner(cfg.SigningSecret)
+	if err != nil {
+		return fmt.Errorf("preflight signed URL: %w", err)
+	}
+	if cfg.MediaPublicScheme != "https" {
+		slog.Warn("MEDIA_PUBLIC_SCHEME là http: token signed URL đi trong query string "+
+			"nên sẽ lộ trên đường truyền. Production phải dùng https.",
+			"scheme", cfg.MediaPublicScheme)
+	}
+
 	// --- Reconciler ---
 	hub := websocket.NewHub()
 	camerasRepo := metadata.NewCamerasRepo(db)
+	sessionsRepo := metadata.NewSessionsRepo(db)
 	reconciler := gateway.NewReconciler(mtx, camerasRepo, hub.PublishFunc())
 
 	// Nạp trạng thái đã biết để restart không phát lại event cho mọi camera.
@@ -133,23 +145,27 @@ func run() error {
 	// secret, KHÔNG bằng network binding: listener phải bind 0.0.0.0 để container
 	// khác tới được, nên "chỉ mạng nội bộ" là giả định chứ không phải kiểm soát.
 	//
-	// P2 thay handler này bằng bản verify signed URL thật. Đến lúc đó nó từ chối
-	// mọi thứ — fail closed, đúng hướng: Caddy nhận 401 và không phục vụ byte nào.
 	// Không ràng buộc method: MediaMTX auth hook gửi POST, còn Caddy forward_auth
 	// gửi GET. Khoá cứng POST khiến Caddy nhận 405 thay vì 401 — vẫn fail-closed
 	// nhưng che mất nguyên nhân thật khi chẩn đoán.
+	//
+	// Rate limit ở đây là bắt buộc, không phải tuỳ chọn: endpoint này trả 200 hoặc
+	// 401 cho một token bất kỳ — chính là oracle kẻ tấn công cần để dò.
 	internalMux.Handle("/internal/auth", api.RequireInternalSecret(
 		cfg.InternalHookSecret,
-		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			http.Error(w, "signed URL verification chưa triển khai (P2)",
-				http.StatusUnauthorized)
-		}),
+		api.RateLimit(50, 100, api.NewInternalAuthHandler(signer, sessionsRepo)),
 	))
 
 	// --- Listener public ---
+	liveIssuer := live.NewIssuer(
+		camerasRepo, sessionsRepo, signer, reconciler.Liveness(),
+		cfg.MediaPublicScheme, cfg.MediaMTXPublicHost, cfg.LiveURLTTL,
+	)
+
 	publicMux := api.NewPublicMux(api.PublicDeps{
 		Verifier: verifier,
 		Cameras:  api.NewCamerasHandler(camerasRepo, cfg.CameraHostAllowlist),
+		Live:     api.NewLiveHandler(liveIssuer),
 		WS:       hub.Handler(),
 	})
 

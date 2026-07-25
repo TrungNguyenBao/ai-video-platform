@@ -10,6 +10,7 @@ import (
 type PublicDeps struct {
 	Verifier *auth.Verifier
 	Cameras  *CamerasHandler
+	Live     *LiveHandler
 	WS       http.HandlerFunc
 }
 
@@ -28,6 +29,7 @@ func NewPublicMux(d PublicDeps) http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("PUT "+basePath+"/cameras/{cameraId}", d.Cameras.Upsert)
+	mux.HandleFunc("GET "+basePath+"/live/{cameraId}", d.Live.Get)
 	mux.HandleFunc("GET "+basePath+"/ws", d.WS)
 
 	// Bắt mọi thứ còn lại để trả lỗi đúng định dạng contract thay vì trang 404
@@ -36,5 +38,8 @@ func NewPublicMux(d PublicDeps) http.Handler {
 		writeError(w, http.StatusNotFound, "not_found", "endpoint không tồn tại")
 	})
 
-	return RequireJWT(d.Verifier, mux)
+	// Rate limit TRƯỚC JWT: verify chữ ký RSA tốn CPU, nên để nó sau giới hạn
+	// thì một luồng token rác không biến thành tấn công cạn CPU.
+	// 20 req/s, burst 40 — thoải mái cho Control Plane, chặn được dò tự động.
+	return RateLimit(20, 40, RequireJWT(d.Verifier, mux))
 }
