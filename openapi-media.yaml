@@ -49,6 +49,12 @@ paths:
 
         Không có endpoint này thì bảng `cameras` vĩnh viễn rỗng và mọi lời gọi
         `/live/{cameraId}` trả 404.
+
+
+        Camera chưa có recording policy sẽ được gán mặc định **continuous, giữ 7
+        ngày** trong cùng transaction — không có policy nghĩa là camera không ghi
+        gì cả, và triệu chứng duy nhất là timeline trống. Policy đã tồn tại KHÔNG
+        bị ghi đè: cập nhật `streamUrl` không được phép đặt lại retention.
       parameters:
         - { name: cameraId, in: path, required: true, schema: { $ref: "#/components/schemas/CameraId" } }
       requestBody:

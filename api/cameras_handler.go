@@ -8,6 +8,7 @@ import (
 
 	"github.com/ai-retail/ai-video-platform/internal/validate"
 	"github.com/ai-retail/ai-video-platform/metadata"
+	"github.com/ai-retail/ai-video-platform/recording"
 )
 
 // maxBodyBytes giới hạn thân request. Body camera chỉ vài trăm byte.
@@ -68,7 +69,11 @@ func (h *CamerasHandler) Upsert(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cam, created, err := h.repo.Upsert(r.Context(), cameraID, req.Code, req.StreamURL)
+	// Camera mới nhận policy continuous/7d ngay trong cùng transaction: không có
+	// policy thì reconciler hiểu là "không ghi" và camera im lặng không sinh
+	// segment nào.
+	cam, created, err := h.repo.Upsert(
+		r.Context(), cameraID, req.Code, req.StreamURL, recording.DefaultPolicy())
 	if err != nil {
 		slog.Error("upsert camera thất bại", "camera_id", cameraID, "err", err)
 		writeError(w, http.StatusInternalServerError, "internal", "không lưu được camera")

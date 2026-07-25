@@ -28,6 +28,16 @@ const StorageLocal = "local"
 // — disk đầy sau vài tháng và triệu chứng lại trông giống lỗi của retention job.
 const maxCustomRetentionDays = 365
 
+// DefaultPolicy là chính sách gán cho camera vừa đăng ký mà chưa có policy.
+//
+// Camera không có policy sẽ không ghi gì cả — live chạy bình thường nên triệu
+// chứng duy nhất là timeline trống. Mặc định continuous/7 ngày biến trường hợp
+// hay gặp nhất thành hành vi mặc định, còn Control Plane vẫn ghi đè được bằng
+// PUT /media/recording-policies/{cameraId}.
+func DefaultPolicy() metadata.DefaultPolicy {
+	return metadata.DefaultPolicy{Mode: string(ModeContinuous), RetentionDays: 7}
+}
+
 // PolicyInput là policy do Control Plane gửi, trước khi kiểm tra.
 type PolicyInput struct {
 	Mode                string
