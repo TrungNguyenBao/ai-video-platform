@@ -1,0 +1,70 @@
+# =====================================================================
+# ai-video-platform (Media Plane) — Go + MediaMTX
+# =====================================================================
+
+# --- Go ---
+bin/
+dist/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+/vendor/
+go.work
+go.work.sum
+
+# --- Secrets & config ---
+.env*
+!.env.example
+*.pem
+*.key
+!**/testdata/**/*.key
+
+# --- Media storage (NEVER commit video/images) ---
+# STORAGE_ROOT mặc định là ./var/media — KHÔNG dùng ./storage vì đó là package Go.
+/var/
+/recordings/
+/snapshots/
+/exports/
+*.mp4
+*.mkv
+*.ts
+*.m4s
+*.m3u8
+*.jpg
+*.jpeg
+*.png
+!docs/**/*.png
+!docs/**/*.jpg
+
+# --- Test & coverage ---
+/coverage/
+coverage.out
+coverage.html
+
+# --- Local runtime state ---
+logs.txt
+*.log
+.serena/cache
+repomix-output.xml
+__pycache__
+
+# --- OS / editor ---
+.DS_Store
+Thumbs.db
+.idea/
+*.swp
+
+# --- ClaudeKit generated runtime layout ---
+/.claude/
+# Nhưng vẫn track rules mà Claude Code đọc
+!/.claude/rules/
+prompt.md
+ck.md
+
+# NOTE: plans/ ĐƯỢC track có chủ đích.
+# plans/260725-0802-media-plane-mvp/ chứa contract extensions đã duyệt,
+# red-team findings và validation decisions — mất là mất luôn lý do thiết kế.

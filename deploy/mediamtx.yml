@@ -1,0 +1,91 @@
+# MediaMTX v1.19.3 — cấu hình POC.
+#
+# Giá trị ở đây là điểm khởi đầu cho spike P0. Mọi khẳng định về khả năng của
+# MediaMTX phải được kiểm chứng bằng curl/log thật, không phải bằng file này.
+
+logLevel: info
+logDestinations: [stdout]
+
+# --- Control API (S6: patch runtime per-path) ---
+api: yes
+apiAddress: :9997
+
+# --- Metrics (S7: tên metric FPS/bitrate/viewer) ---
+metrics: yes
+metricsAddress: :9998
+
+# --- Playback server (S1: /list, /get, seek, Range) ---
+playback: yes
+playbackAddress: :9996
+
+# --- Protocol cho browser ---
+rtsp: yes
+rtspAddress: :8554
+
+hls: yes
+hlsAddress: :8888
+hlsAlwaysRemux: no
+hlsVariant: lowLatency
+
+webrtc: yes
+webrtcAddress: :8889
+# POC chạy LAN, không có STUN/TURN ngoài.
+webrtcLocalUDPAddress: :8189
+webrtcIPsFromInterfaces: yes
+
+rtmp: no
+srt: no
+
+# --- Auth ---
+# SPIKE S4a/S4b: auth hook đang TẮT ở giai đoạn spike để đo baseline trước.
+# Bật ở P2 sau khi S4a ghi được nguyên văn body hook gửi.
+#
+# authMethod: http
+# authHTTPAddress: http://media-api:8081/internal/auth
+# authHTTPExclude:
+#   - action: publish     # camera publish nội bộ, không qua signed URL
+# Đo ở spike S4a/S4b (xem plans/reports/spike-260725-mediamtx-capability-report.md):
+#   - Cả :8889 WebRTC, :8888 HLS và :9996 playback ĐỀU hỏi hook. Không edge nào lọt.
+#   - Body hook gửi: {action, id, ip, password, path, protocol, query, token, user, userAgent}
+#   - CẢNH BÁO: trường `token` LUÔN RỖNG dù URL có ?token=xxx. Nó dành cho chế độ JWT
+#     riêng của MediaMTX. media-api phải parse token từ chuỗi `query`.
+#   - `action` là `read` cho live (webrtc/hls) và `playback` cho :9996.
+#
+# Bật lại ở P2 khi /internal/auth đã tồn tại. Để `internal` cho tới lúc đó — trỏ hook
+# vào endpoint chưa có sẽ khiến mọi request bị từ chối một cách khó chẩn đoán.
+#
+# authMethod: http
+# authHTTPAddress: http://media-api:8081/internal/auth
+# authHTTPExclude:
+#   - action: publish   # camera publish nội bộ, không đi qua signed URL
+#   - action: api       # media-api gọi control API bằng network nội bộ
+#   - action: metrics
+authMethod: internal
+authInternalUsers:
+  - user: any
+    pass:
+    ips: []
+    permissions:
+      - action: publish
+      - action: read
+      - action: playback
+      - action: api
+      - action: metrics
+
+# --- Recording ---
+# Segment 60s cho spike (plan dùng 10 phút ở production) — cần vòng lặp nhanh
+# để quan sát segment đóng, hook bắn, và metadata sinh ra.
+pathDefaults:
+  record: no
+  # Nhánh recordings/ của volume `media`. Snapshots và exports nằm nhánh riêng
+  # để Caddy chỉ mount hai nhánh kia — xem docker-compose.yml.
+  recordPath: /media/recordings/%path/%Y-%m-%d_%H-%M-%S-%f
+  recordFormat: fmp4
+  recordPartDuration: 1s
+  recordSegmentDuration: 60s
+  recordDeleteAfter: 0s   # 0 = MediaMTX không tự xoá; retention do media-api quản
+
+paths:
+  # Camera giả cho spike. Không có source: chờ ffmpeg publish vào.
+  cam-test:
+    record: yes

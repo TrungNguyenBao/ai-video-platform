@@ -1,0 +1,187 @@
+openapi: 3.0.3
+info:
+  title: AI Retail — Media Platform API
+  description: >
+    API của AI Video Platform (ai-video-platform, Go + MediaMTX).
+    Chỉ Control Plane gọi các endpoint cấp session (JWT do Control Plane ký);
+    Browser dùng signed URL trả về để kết nối media TRỰC TIẾP.
+    Platform KHÔNG làm AI, KHÔNG chứa logic nghiệp vụ, KHÔNG lưu byte video trong DB.
+  version: 1.0.0-mvp
+servers:
+  - url: https://media.retail.local/media
+    description: POC (Docker Compose)
+security:
+  - bearerAuth: []
+
+paths:
+  /live/{cameraId}:
+    get:
+      summary: Cấp signed live session (WebRTC ưu tiên, HLS fallback)
+      parameters:
+        - { name: cameraId, in: path, required: true, schema: { type: string } }
+        - { name: protocol, in: query, schema: { type: string, enum: [webrtc, hls], default: webrtc } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StreamSession" }
+  /playback:
+    get:
+      summary: Cấp signed playback session theo khoảng thời gian
+      parameters:
+        - { name: cameraId, in: query, required: true, schema: { type: string } }
+        - { name: startTime, in: query, required: true, schema: { type: string, format: date-time } }
+        - { name: endTime, in: query, required: true, schema: { type: string, format: date-time } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StreamSession" }
+  /recordings:
+    get:
+      summary: Danh sách segment recording (metadata, không phải byte)
+      parameters:
+        - { name: cameraId, in: query, schema: { type: string } }
+        - { name: from, in: query, schema: { type: string, format: date-time } }
+        - { name: to, in: query, schema: { type: string, format: date-time } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Recording" }
+  /recordings/{id}:
+    delete:
+      summary: Xóa segment (retention enforcement / thủ công)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "204": { description: No Content }
+  /snapshot:
+    post:
+      summary: Chụp snapshot từ live hoặc playback
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [cameraId]
+              properties:
+                cameraId: { type: string }
+                atTimestamp: { type: string, format: date-time, nullable: true }
+                watermark: { type: boolean, default: false }
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Snapshot" }
+  /snapshots:
+    get:
+      summary: Danh sách snapshot metadata
+      parameters:
+        - { name: cameraId, in: query, schema: { type: string } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Snapshot" }
+  /export:
+    post:
+      summary: Tạo job export MP4 (bất đồng bộ)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [cameraId, startTime, endTime]
+              properties:
+                cameraId: { type: string }
+                startTime: { type: string, format: date-time }
+                endTime: { type: string, format: date-time }
+                format: { type: string, enum: [mp4], default: mp4 }
+                watermark: { type: boolean, default: false }
+      responses:
+        "202":
+          description: Accepted
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ExportJob" }
+  /export/{jobId}:
+    get:
+      summary: Trạng thái job export
+      parameters:
+        - { name: jobId, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ExportJob" }
+  /recording-policies/{cameraId}:
+    put:
+      summary: Đặt chính sách recording + retention cho camera (Control Plane gọi)
+      parameters:
+        - { name: cameraId, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                mode: { type: string, enum: [continuous, event, motion, schedule] }
+                retentionDays: { type: integer, enum: [7, 15, 30], nullable: true }
+                customRetentionDays: { type: integer, nullable: true }
+                storageType: { type: string, enum: [local, nas, minio, s3] }
+      responses:
+        "200": { description: OK }
+
+components:
+  securitySchemes:
+    bearerAuth: { type: http, scheme: bearer, bearerFormat: JWT }
+  schemas:
+    StreamSession:
+      type: object
+      properties:
+        streamId: { type: string }
+        protocol: { type: string, enum: [webrtc, hls, mp4] }
+        url: { type: string }
+        expiresAt: { type: string, format: date-time }
+    Recording:
+      type: object
+      properties:
+        id: { type: string }
+        cameraId: { type: string }
+        filePath: { type: string }
+        startTime: { type: string, format: date-time }
+        endTime: { type: string, format: date-time }
+        duration: { type: integer, description: giây }
+        fileSize: { type: integer, description: bytes }
+        codec: { type: string }
+        storageType: { type: string, enum: [local, nas, minio, s3] }
+    Snapshot:
+      type: object
+      properties:
+        id: { type: string }
+        cameraId: { type: string }
+        imagePath: { type: string }
+        url: { type: string, description: signed URL }
+        createdAt: { type: string, format: date-time }
+    ExportJob:
+      type: object
+      properties:
+        id: { type: string }
+        status: { type: string, enum: [queued, processing, completed, failed] }
+        outputPath: { type: string, nullable: true }
+        url: { type: string, nullable: true }
+        error: { type: string, nullable: true }

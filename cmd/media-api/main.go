@@ -1,0 +1,171 @@
+// Command media-api là control plane của media platform.
+//
+// Nó cấp signed URL, quản lý metadata và điều khiển MediaMTX. Nó KHÔNG BAO GIỜ
+// phục vụ byte video/ảnh — byte đi thẳng browser ⇄ MediaMTX (live/playback)
+// hoặc browser ⇄ media-files (snapshot/export).
+//
+// Hai listener:
+//
+//	:8080  public   — /media/*, Control Plane gọi bằng JWT
+//	:8081  internal — /internal/*, /metrics, /healthz, /readyz
+//
+// Listener nội bộ bind 0.0.0.0 chứ không phải loopback: MediaMTX chạy trong
+// container nên không tới được loopback của host. Bảo vệ bằng X-Internal-Secret,
+// không bằng network binding.
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/ai-retail/ai-video-platform/api"
+	"github.com/ai-retail/ai-video-platform/config"
+	"github.com/ai-retail/ai-video-platform/metadata"
+	"github.com/ai-retail/ai-video-platform/monitoring"
+	"github.com/ai-retail/ai-video-platform/storage"
+)
+
+func main() {
+	if err := run(); err != nil {
+		slog.Error("media-api dừng do lỗi", "err", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	// Toàn hệ thống chạy UTC. Đặt trước mọi thứ khác để không có timestamp nào
+	// được tạo ở local time. Xem plan: lệch timezone → expires_at sai →
+	// retention xoá sớm → mất dữ liệu không hồi phục.
+	time.Local = time.UTC
+
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	slog.SetDefault(logger)
+
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	// --- Preflight: fail fast trước khi mở cổng ---
+	pathMapper, err := storage.NewPathMapper(cfg.StorageRoot, cfg.StorageContainerRoot)
+	if err != nil {
+		return fmt.Errorf("preflight ánh xạ đường dẫn: %w", err)
+	}
+
+	db, err := metadata.Open(ctx, cfg.DBDSN)
+	if err != nil {
+		return fmt.Errorf("preflight Postgres: %w", err)
+	}
+	defer db.Close()
+
+	if err := db.VerifyUTC(ctx); err != nil {
+		return fmt.Errorf("preflight timezone: %w", err)
+	}
+
+	applied, err := metadata.Migrate(ctx, db)
+	if err != nil {
+		return fmt.Errorf("migration: %w", err)
+	}
+	if len(applied) > 0 {
+		slog.Info("đã áp dụng migration", "versions", applied)
+	} else {
+		slog.Info("schema đã ở phiên bản mới nhất")
+	}
+
+	slog.Info("preflight xong",
+		"storage_host_root", pathMapper.HostRoot(),
+		"storage_container_root", pathMapper.ContainerRoot(),
+		"mediamtx_api", cfg.MediaMTXAPIURL,
+	)
+
+	// --- Listener nội bộ ---
+	health := monitoring.NewHealth(map[string]monitoring.Checker{"postgres": db})
+	internalMux := http.NewServeMux()
+	internalMux.HandleFunc("GET /healthz", health.LivenessHandler())
+	internalMux.HandleFunc("GET /readyz", health.ReadinessHandler())
+
+	// /internal/* — chỉ MediaMTX và media-files (Caddy) gọi. Bảo vệ bằng shared
+	// secret, KHÔNG bằng network binding: listener phải bind 0.0.0.0 để container
+	// khác tới được, nên "chỉ mạng nội bộ" là giả định chứ không phải kiểm soát.
+	//
+	// P2 thay handler này bằng bản verify signed URL thật. Đến lúc đó nó từ chối
+	// mọi thứ — fail closed, đúng hướng: Caddy nhận 401 và không phục vụ byte nào.
+	// Không ràng buộc method: MediaMTX auth hook gửi POST, còn Caddy forward_auth
+	// gửi GET. Khoá cứng POST khiến Caddy nhận 405 thay vì 401 — vẫn fail-closed
+	// nhưng che mất nguyên nhân thật khi chẩn đoán.
+	internalMux.Handle("/internal/auth", api.RequireInternalSecret(
+		cfg.InternalHookSecret,
+		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "signed URL verification chưa triển khai (P2)",
+				http.StatusUnauthorized)
+		}),
+	))
+
+	// --- Listener public ---
+	// Route /media/* được thêm ở P1 trở đi. Hiện tại chỉ có mux rỗng để xác nhận
+	// cổng mở được và graceful shutdown hoạt động.
+	publicMux := http.NewServeMux()
+
+	internalSrv := newServer(cfg.InternalAddr, internalMux)
+	publicSrv := newServer(cfg.HTTPAddr, publicMux)
+
+	errCh := make(chan error, 2)
+	go serve(internalSrv, "internal", errCh)
+	go serve(publicSrv, "public", errCh)
+
+	select {
+	case err := <-errCh:
+		return err
+	case <-ctx.Done():
+		slog.Info("nhận tín hiệu dừng, bắt đầu graceful shutdown")
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+	defer cancel()
+
+	// Thứ tự cố định, không phải map: public phải drain TRƯỚC để ngừng nhận việc
+	// mới, rồi mới tới internal (health/auth hook vẫn cần phục vụ trong lúc drain).
+	var shutdownErr error
+	for _, s := range []struct {
+		name string
+		srv  *http.Server
+	}{
+		{"public", publicSrv},
+		{"internal", internalSrv},
+	} {
+		if err := s.srv.Shutdown(shutdownCtx); err != nil {
+			slog.Error("shutdown không sạch", "server", s.name, "err", err)
+			shutdownErr = err
+		}
+	}
+	slog.Info("media-api đã dừng")
+	return shutdownErr
+}
+
+func newServer(addr string, h http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           h,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+}
+
+func serve(srv *http.Server, name string, errCh chan<- error) {
+	slog.Info("HTTP server đang lắng nghe", "server", name, "addr", srv.Addr)
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		errCh <- fmt.Errorf("%s server: %w", name, err)
+	}
+}

@@ -1,0 +1,51 @@
+# media-files — phục vụ byte snapshot JPEG và export MP4.
+#
+# Tồn tại vì: MediaMTX không serve file tuỳ ý, còn media-api thì KHÔNG ĐƯỢC serve
+# byte (ranh giới bất di bất dịch). Thiếu service này, signed URL của snapshot và
+# export trỏ vào hư không — và ai đó sẽ "tạm" thêm file handler vào media-api.
+
+:8890 {
+	log {
+		output stdout
+		# Token nằm trong query string, và signed URL là lớp phân quyền theo camera
+		# DUY NHẤT còn lại sau quyết định JWT tối giản. Khối `log` chỉ có
+		# output+format KHÔNG lọc gì — nó bật access log mặc định của Caddy, vốn ghi
+		# nguyên URI kèm query. Phải dùng encoder `filter` và xoá tường minh.
+		format filter {
+			wrap console
+			fields {
+				request>uri query {
+					delete token
+					delete sig
+					delete signature
+					delete access_token
+				}
+			}
+		}
+	}
+
+	# Chỉ phục vụ snapshots/ và exports/. Cây recordings/ KHÔNG được mount vào
+	# service này (xem docker-compose.yml): một lỗi thiếu ràng buộc path→camera ở P5
+	# sẽ biến một token download bất kỳ thành quyền đọc toàn bộ kho recording.
+	root * /srv/media
+
+	# Mỗi request phải mang signed URL hợp lệ với action=download.
+	# media-api xác thực; Caddy chỉ chuyển tiếp và tuân theo phán quyết.
+	#
+	# LƯU Ý cho P2: khi /internal/auth bật kiểm tra X-Internal-Secret, phải thêm
+	# `header_up X-Internal-Secret {env.INTERNAL_HOOK_SECRET}` vào đây, nếu không
+	# mọi lượt tải snapshot/export sẽ 401.
+	forward_auth media-api:8081 {
+		uri /internal/auth
+	}
+
+	file_server {
+		# KHÔNG autoindex. Bật lên là cho phép liệt kê toàn bộ cây lưu trữ.
+		browse off
+	}
+
+	header {
+		-Server
+		X-Content-Type-Options nosniff
+	}
+}

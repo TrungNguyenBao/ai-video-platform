@@ -1,0 +1,29 @@
+# Build context cho deploy/Dockerfile.
+#
+# Quan trọng nhất: .env chứa SIGNING_SECRET, INTERNAL_HOOK_SECRET và mật khẩu
+# Postgres. `COPY . .` sẽ đưa nó vào layer builder và vào mọi entry cache build —
+# secret rời khỏi máy dù image cuối chỉ chứa binary.
+
+.env
+.env.*
+!.env.example
+deploy/secrets/
+*.pem
+*.key
+
+.git/
+.gitignore
+.dockerignore
+
+# Không cần để build, và nặng.
+plans/
+docs/
+release-manifest.json
+.claude/
+var/
+bin/
+tests/spike/
+
+# Artefact build
+*.exe
+coverage.out

@@ -1,0 +1,160 @@
+# ai-video-platform — POC stack.
+#
+# Mọi service chạy container, kể cả media-api. Xem deploy/Dockerfile để biết
+# vì sao (tóm tắt: cùng network + cùng bind mount → không còn ranh giới
+# host/container để auth hook, record hook và path validation gãy).
+#
+# PHẢI chạy từ gốc repo, kèm --project-directory . :
+#
+#   docker compose --project-directory . -f deploy/docker-compose.yml up -d
+#
+# --project-directory . khiến compose tìm .env ở gốc repo (nơi lập trình viên
+# mong đợi) thay vì cạnh file compose. Đổi lại, MỌI đường dẫn tương đối bên dưới
+# tính từ gốc repo — nên chúng đều mang tiền tố ./deploy/. Dùng `make up`.
+#
+# CẢNH BÁO CỔNG: mọi cổng dưới đây bind 127.0.0.1 vì auth hook CHƯA bật (P2).
+# Ở trạng thái hiện tại MediaMTX cho phép đọc mọi camera không cần xác thực —
+# publish ra 0.0.0.0 là mở toàn bộ kho video cho LAN. Chỉ đổi sang 0.0.0.0 sau
+# khi P2 bật authMethod: http và gỡ authInternalUsers.
+
+name: ai-video-platform
+
+# Bố cục volume `media` (một gốc duy nhất, ba nhánh):
+#   /media/recordings/<path>/<segment>.mp4   ← MediaMTX ghi
+#   /media/snapshots/...                     ← media-api ghi (P5)
+#   /media/exports/...                       ← media-api ghi (P5)
+# Caddy CHỈ mount hai nhánh sau. Cây recordings không bao giờ lọt vào phạm vi
+# phục vụ file — phòng khi P5 thiếu ràng buộc path→camera trên token download.
+
+services:
+  # Named volume được Docker tạo với owner root:root. MediaMTX ghi segment,
+  # media-api ffprobe rồi xoá chúng — hai container phải cùng uid, nếu không
+  # retention fail vĩnh viễn với "permission denied" trên chính file mình cần xoá.
+  # Chạy một lần, dựng cây thư mục và chốt quyền trước khi service nào chạm vào.
+  init-storage:
+    image: alpine:3.21
+    command: >
+      sh -c "mkdir -p /media/recordings /media/snapshots /media/exports
+      && chown -R 10001:10001 /media && chmod -R 0775 /media"
+    volumes:
+      - media:/media
+    restart: "no"
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: media
+      # Không có giá trị mặc định: thiếu .env thì compose phải dừng, chứ không
+      # được lặng lẽ dựng DB với mật khẩu media/media.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?bat buoc dat trong .env}
+      POSTGRES_DB: media
+      # UTC bắt buộc: lệch timezone → expires_at sai → retention xoá sớm.
+      TZ: UTC
+      PGTZ: UTC
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U media -d media"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  mediamtx:
+    # Tag -ffmpeg là Alpine và CÓ shell + wget + ffmpeg + ffprobe.
+    # Tag mặc định là scratch: không shell, không wget → runOnRecordSegmentComplete
+    # không chạy được. Đây là kết quả đo ở spike S3, không phải suy đoán.
+    image: bluenviron/mediamtx:1.19.3-ffmpeg
+    # Cùng uid với media-api để segment ghi ra đọc/xoá được từ phía kia.
+    user: "10001:10001"
+    depends_on:
+      init-storage:
+        condition: service_completed_successfully
+    environment:
+      MTX_CONFPATH: /mediamtx.yml
+      TZ: UTC
+    ports:
+      - "127.0.0.1:8554:8554"   # RTSP ingest (camera thật được PULL, cổng này chỉ để test)
+      - "127.0.0.1:8888:8888"   # HLS
+      - "127.0.0.1:8889:8889"   # WebRTC (WHEP)
+      - "127.0.0.1:8189:8189/udp"
+      - "127.0.0.1:9996:9996"   # playback server
+      - "127.0.0.1:9997:9997"   # control API — KHÔNG BAO GIỜ expose ra ngoài
+      - "127.0.0.1:9998:9998"   # metrics — KHÔNG BAO GIỜ expose ra ngoài
+    volumes:
+      - ./deploy/mediamtx.yml:/mediamtx.yml:ro
+      - media:/media
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://localhost:9997/v3/paths/list"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  media-api:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile
+    environment:
+      HTTP_ADDR: ":8080"
+      INTERNAL_ADDR: ":8081"
+      DB_DSN: postgres://media:${POSTGRES_PASSWORD:?bat buoc dat trong .env}@postgres:5432/media?sslmode=disable
+      MEDIAMTX_API_URL: http://mediamtx:9997
+      MEDIAMTX_PUBLIC_HOST: ${MEDIAMTX_PUBLIC_HOST:-localhost}
+      MEDIA_FILES_PUBLIC_HOST: ${MEDIA_FILES_PUBLIC_HOST:-localhost:8890}
+      JWT_PUBLIC_KEY_PATH: /secrets/control-plane-public.pem
+      JWT_ISSUER: ${JWT_ISSUER:-https://control.retail.local}
+      JWT_AUDIENCE: ${JWT_AUDIENCE:-media-platform}
+      SIGNING_SECRET: ${SIGNING_SECRET:?bat buoc dat trong .env}
+      INTERNAL_HOOK_SECRET: ${INTERNAL_HOOK_SECRET:?bat buoc dat trong .env}
+      # Cùng đường dẫn ở cả hai container → ánh xạ là identity, nhưng PathMapper
+      # vẫn chạy vì nó còn nhiệm vụ chặn traversal và symlink escape.
+      STORAGE_ROOT: /media
+      STORAGE_CONTAINER_ROOT: /media
+      TZ: UTC
+    ports:
+      # CHỈ cổng public. :8081 (internal) KHÔNG publish ra host — MediaMTX và Caddy
+      # gọi nó qua service name trong network nội bộ. Publish ra host là biến
+      # /internal/auth thành oracle kiểm tra token cho bất kỳ ai trên máy.
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - media:/media
+      - ./deploy/secrets:/secrets:ro
+    depends_on:
+      init-storage:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      mediamtx:
+        condition: service_healthy
+    restart: unless-stopped
+
+  media-files:
+    # Phục vụ byte snapshot/export. MediaMTX không serve file tuỳ ý, và media-api
+    # không bao giờ được serve byte — nên cần service riêng.
+    image: caddy:2.8-alpine
+    ports:
+      - "127.0.0.1:8890:8890"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      # CHỈ hai nhánh này. KHÔNG mount cả volume — làm vậy là đưa toàn bộ cây
+      # recordings vào phạm vi phục vụ, trái với ranh giới phase-00 đặt ra.
+      - type: volume
+        source: media
+        target: /srv/media/snapshots
+        read_only: true
+        volume:
+          subpath: snapshots
+      - type: volume
+        source: media
+        target: /srv/media/exports
+        read_only: true
+        volume:
+          subpath: exports
+    depends_on:
+      - media-api
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  media:
