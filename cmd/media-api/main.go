@@ -26,10 +26,13 @@ import (
 	"time"
 
 	"github.com/ai-retail/ai-video-platform/api"
+	"github.com/ai-retail/ai-video-platform/auth"
 	"github.com/ai-retail/ai-video-platform/config"
+	"github.com/ai-retail/ai-video-platform/gateway"
 	"github.com/ai-retail/ai-video-platform/metadata"
 	"github.com/ai-retail/ai-video-platform/monitoring"
 	"github.com/ai-retail/ai-video-platform/storage"
+	"github.com/ai-retail/ai-video-platform/websocket"
 )
 
 func main() {
@@ -82,11 +85,44 @@ func run() error {
 		slog.Info("schema đã ở phiên bản mới nhất")
 	}
 
+	verifier, err := auth.NewVerifier(cfg.JWTPublicKeyPath, cfg.JWTIssuer, cfg.JWTAudience)
+	if err != nil {
+		return fmt.Errorf("preflight JWT: %w", err)
+	}
+
+	mtx := gateway.NewClient(cfg.MediaMTXAPIURL)
+	if err := mtx.Ping(ctx); err != nil {
+		return fmt.Errorf("preflight MediaMTX: %w", err)
+	}
+
+	if len(cfg.CameraHostAllowlist) == 0 {
+		slog.Warn("CAMERA_HOST_ALLOWLIST rỗng: stream_url được phép trỏ tới mọi host " +
+			"công cộng. Loopback và link-local vẫn bị chặn. Đặt allowlist trước production.")
+	}
+
 	slog.Info("preflight xong",
 		"storage_host_root", pathMapper.HostRoot(),
 		"storage_container_root", pathMapper.ContainerRoot(),
 		"mediamtx_api", cfg.MediaMTXAPIURL,
+		"camera_allowlist_cidrs", len(cfg.CameraHostAllowlist),
 	)
+
+	// --- Reconciler ---
+	hub := websocket.NewHub()
+	camerasRepo := metadata.NewCamerasRepo(db)
+	reconciler := gateway.NewReconciler(mtx, camerasRepo, hub.PublishFunc())
+
+	// Prime PHẢI chạy trước khi tạo path nào: nó chụp lại danh sách path do file
+	// cấu hình MediaMTX tạo ra, để reconciler không bao giờ xoá chúng.
+	if err := reconciler.Prime(ctx); err != nil {
+		return fmt.Errorf("preflight danh sách path MediaMTX: %w", err)
+	}
+
+	reconcilerDone := make(chan struct{})
+	go func() {
+		defer close(reconcilerDone)
+		reconciler.Run(ctx)
+	}()
 
 	// --- Listener nội bộ ---
 	health := monitoring.NewHealth(map[string]monitoring.Checker{"postgres": db})
@@ -112,9 +148,11 @@ func run() error {
 	))
 
 	// --- Listener public ---
-	// Route /media/* được thêm ở P1 trở đi. Hiện tại chỉ có mux rỗng để xác nhận
-	// cổng mở được và graceful shutdown hoạt động.
-	publicMux := http.NewServeMux()
+	publicMux := api.NewPublicMux(api.PublicDeps{
+		Verifier: verifier,
+		Cameras:  api.NewCamerasHandler(camerasRepo, cfg.CameraHostAllowlist),
+		WS:       hub.Handler(),
+	})
 
 	internalSrv := newServer(cfg.InternalAddr, internalMux)
 	publicSrv := newServer(cfg.HTTPAddr, publicMux)
@@ -147,6 +185,14 @@ func run() error {
 			slog.Error("shutdown không sạch", "server", s.name, "err", err)
 			shutdownErr = err
 		}
+	}
+
+	// Đợi reconciler dừng hẳn: nó có thể đang ghi last_state hoặc gọi MediaMTX.
+	// Thoát khi nó còn chạy sẽ để lại thao tác dở giữa chừng.
+	select {
+	case <-reconcilerDone:
+	case <-shutdownCtx.Done():
+		slog.Warn("reconciler chưa dừng kịp trong thời gian shutdown")
 	}
 	slog.Info("media-api đã dừng")
 	return shutdownErr

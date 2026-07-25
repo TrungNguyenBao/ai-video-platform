@@ -8,6 +8,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -53,6 +54,10 @@ type Config struct {
 	// Storage
 	StorageRoot          string // đường dẫn trên HOST, vd D:\media\storage
 	StorageContainerRoot string // đường dẫn tương ứng trong container MediaMTX, vd /recordings
+
+	// CameraHostAllowlist giới hạn host mà `stream_url` được phép trỏ tới.
+	// Rỗng = cho phép mọi host công cộng (loopback/link-local vẫn luôn bị chặn).
+	CameraHostAllowlist []*net.IPNet
 
 	// Vận hành
 	ShutdownTimeout time.Duration
@@ -139,6 +144,13 @@ func Load() (*Config, error) {
 			cfg.StorageContainerRoot))
 	}
 
+	// --- Allowlist host camera (chống SSRF qua stream_url) ---
+	nets, err := parseCIDRList(os.Getenv("CAMERA_HOST_ALLOWLIST"))
+	if err != nil {
+		problems = append(problems, err.Error())
+	}
+	cfg.CameraHostAllowlist = nets
+
 	// --- Shutdown timeout ---
 	d, err := parseDurationDefault("SHUTDOWN_TIMEOUT", 15*time.Second)
 	if err != nil {
@@ -190,6 +202,29 @@ func checkWritableDir(dir string) error {
 	name := f.Name()
 	f.Close()
 	return os.Remove(name)
+}
+
+// parseCIDRList parse danh sách CIDR phân tách bằng dấu phẩy.
+// Chuỗi rỗng trả về nil — nghĩa là không giới hạn theo allowlist.
+func parseCIDRList(raw string) ([]*net.IPNet, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	var out []*net.IPNet
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		_, n, err := net.ParseCIDR(part)
+		if err != nil {
+			return nil, fmt.Errorf("CAMERA_HOST_ALLOWLIST: %q không phải CIDR hợp lệ "+
+				"(ví dụ đúng: 10.0.0.0/8,192.168.1.0/24)", part)
+		}
+		out = append(out, n)
+	}
+	return out, nil
 }
 
 // checkReadableFile xác nhận path là file thường và đọc được.
