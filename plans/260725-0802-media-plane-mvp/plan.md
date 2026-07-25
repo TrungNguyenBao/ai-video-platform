@@ -117,9 +117,11 @@ Camera ─RTSP│   MediaMTX      │ :8889 WebRTC ◄──── Browser      
 `openapi-media.yaml` và `schema-media.sql` không đủ để MVP chạy. **9 mở rộng public** dưới đây
 đã được duyệt (bạn sở hữu cả Control Plane nên tự duyệt).
 
-> **P0 phải cập nhật `openapi-media.yaml` và `schema-media.sql`** thành nguồn sự thật mới.
-> CLAUDE.md chỉ định hai file đó là contract; để chúng lệch với thứ đang chạy là tự tạo mâu thuẫn
-> và mọi phase sau sẽ không biết tin file nào. Cột "Nếu bị từ chối" giữ lại làm ghi chú thiết kế.
+> ✅ **ĐÃ CẬP NHẬT ở P0 (2026-07-25).** `openapi-media.yaml` v1.1.0-mvp: 12 path, 8 schema,
+> validate sạch qua `openapi-spec-validator`. `schema-media.sql` giữ nguyên DDL gốc nhưng thêm
+> header cảnh báo nó **không** phản ánh trạng thái DB hiện tại, kèm bảng liệt kê 5 migration
+> mở rộng — regenerate cả file sẽ nhân bản migration và tạo drift.
+> Cột "Nếu bị từ chối" giữ lại làm ghi chú thiết kế.
 
 | # | Mở rộng | Loại | Migration | Vì sao bắt buộc | Nếu bị từ chối |
 |---|---|---|---|---|---|

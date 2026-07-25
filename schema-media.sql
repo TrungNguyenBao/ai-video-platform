@@ -5,6 +5,28 @@
 -- cameras ở đây là bản chiếu tối thiểu để relay stream; nguồn sự thật
 -- về camera là Control Plane.
 -- =====================================================================
+--
+-- ⚠️  FILE NÀY LÀ SCHEMA GỐC, KHÔNG PHẢI TRẠNG THÁI HIỆN TẠI CỦA DB.
+--
+-- Nội dung bên dưới tương đương migrations/0001_init.sql. Trạng thái thật của
+-- DB là kết quả áp dụng TOÀN BỘ migrations/*.sql theo thứ tự. Đừng đọc file này
+-- rồi kết luận về schema đang chạy.
+--
+-- Mở rộng đã được duyệt, mỗi migration do đúng một phase sở hữu:
+--
+--   0002_camera_state                        cameras.last_state, last_state_at
+--   0003_signed_url_audits                   bảng signed_url_audits
+--   0004_recording_policies_and_metadata_state
+--                                            bảng recording_policies;
+--                                            recordings.metadata_state,
+--                                            UNIQUE(recordings.file_path)
+--   0005_export_snapshot_expiry              exports.expires_at, snapshots.expires_at
+--   0006_retention_tracking                  recordings.deleted_at, delete_error,
+--                                            delete_attempts + partial index
+--
+-- Để dựng DB: chạy migration runner (media-api tự chạy lúc khởi động), KHÔNG
+-- psql file này.
+-- =====================================================================
 
 CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
 

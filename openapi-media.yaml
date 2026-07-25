@@ -6,7 +6,32 @@ info:
     Chỉ Control Plane gọi các endpoint cấp session (JWT do Control Plane ký);
     Browser dùng signed URL trả về để kết nối media TRỰC TIẾP.
     Platform KHÔNG làm AI, KHÔNG chứa logic nghiệp vụ, KHÔNG lưu byte video trong DB.
-  version: 1.0.0-mvp
+
+
+    ## Base path
+
+    Server URL đã bao gồm `/media`. Path trong tài liệu này là tương đối với nó —
+    `/live/{cameraId}` tức là `https://media.retail.local/media/live/{cameraId}`.
+
+
+    ## Authentication
+
+    JWT RS256 do Control Plane ký. media-api verify chữ ký, `exp`, `iss` và `aud`.
+
+    **JWT tối giản — không có claim scope camera.** Mọi JWT hợp lệ gọi được mọi
+    endpoint cho mọi camera. Đây là quyết định có ý thức cho POC 6 camera nội bộ
+    (xem plan, mục "Mô hình authorization"), KHÔNG phải thiếu sót. Lớp phân quyền
+    theo camera duy nhất còn lại nằm ở signed URL: token media của camera A không
+    phát được camera B ở mọi edge. Trước production phải thêm claim scope.
+
+
+    ## Endpoint nội bộ không nằm trong hợp đồng này
+
+    `POST /internal/auth`, `POST /internal/recordings/segment-complete`, `/metrics`,
+    `/healthz`, `/readyz` chạy trên port nội bộ riêng, yêu cầu header
+    `X-Internal-Secret`, và **không** dành cho Control Plane. Chúng cố tình không
+    được mô tả ở đây.
+  version: 1.1.0-mvp
 servers:
   - url: https://media.retail.local/media
     description: POC (Docker Compose)
@@ -14,23 +39,91 @@ security:
   - bearerAuth: []
 
 paths:
+  /cameras/{cameraId}:
+    put:
+      summary: Đăng ký / cập nhật camera (Control Plane gọi)
+      description: >
+        Idempotent upsert theo `cameraId` (= `ext_id` bên Control Plane). Tạo hoặc
+        cập nhật MediaMTX path tương ứng.
+
+
+        Không có endpoint này thì bảng `cameras` vĩnh viễn rỗng và mọi lời gọi
+        `/live/{cameraId}` trả 404.
+      parameters:
+        - { name: cameraId, in: path, required: true, schema: { $ref: "#/components/schemas/CameraId" } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code, streamUrl]
+              properties:
+                code: { type: string, maxLength: 128 }
+                streamUrl:
+                  type: string
+                  description: >
+                    URL RTSP nguồn. Scheme phải là `rtsp` hoặc `rtsps`, host phải nằm
+                    trong allowlist cấu hình phía server. Có thể chứa credential —
+                    giá trị này không bao giờ được ghi vào log hay body lỗi.
+                  example: rtsp://user:pass@10.0.0.5:554/stream1
+      responses:
+        "200": { description: Đã cập nhật camera có sẵn }
+        "201": { description: Đã tạo camera mới }
+        "400":
+          description: cameraId sai định dạng, hoặc streamUrl sai scheme/ngoài allowlist
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /ws:
+    get:
+      summary: Kênh WebSocket phát sự kiện hạ tầng (Control Plane subscribe)
+      description: >
+        Nâng cấp lên WebSocket. Xác thực bằng cùng JWT như REST.
+
+
+        Chỉ phát **sự kiện hạ tầng**. Không có sự kiện nghiệp vụ nào ở đây —
+        đó là ranh giới bất di bất dịch của platform này.
+      responses:
+        "101": { description: Switching Protocols }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
   /live/{cameraId}:
     get:
       summary: Cấp signed live session (WebRTC ưu tiên, HLS fallback)
       parameters:
-        - { name: cameraId, in: path, required: true, schema: { type: string } }
-        - { name: protocol, in: query, schema: { type: string, enum: [webrtc, hls], default: webrtc } }
+        - { name: cameraId, in: path, required: true, schema: { $ref: "#/components/schemas/CameraId" } }
+        - name: protocol
+          in: query
+          schema: { type: string, enum: [webrtc, hls], default: webrtc }
+          description: >
+            Client tự chọn. Server không đoán network của browser: dùng `hls` khi
+            WebRTC thất bại (ICE fail, firewall chặn UDP).
       responses:
         "200":
           description: OK
           content:
             application/json:
               schema: { $ref: "#/components/schemas/StreamSession" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: Camera đang offline — không cấp URL rác
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+
   /playback:
     get:
       summary: Cấp signed playback session theo khoảng thời gian
+      description: >
+        Token được ký kèm `cameraId` và khoảng thời gian, nên không dùng được cho
+        camera khác hay ngoài khoảng đã cấp.
+
+
+        Lưu ý cho client: playback server không hỗ trợ HTTP Range (đo ở spike P0).
+        Tua phải thực hiện bằng cách yêu cầu session mới với `startTime` khác, không
+        thể dựa vào cơ chế seek mặc định của thẻ `<video>`.
       parameters:
-        - { name: cameraId, in: query, required: true, schema: { type: string } }
+        - { name: cameraId, in: query, required: true, schema: { $ref: "#/components/schemas/CameraId" } }
         - { name: startTime, in: query, required: true, schema: { type: string, format: date-time } }
         - { name: endTime, in: query, required: true, schema: { type: string, format: date-time } }
       responses:
@@ -39,28 +132,99 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/StreamSession" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: Khoảng yêu cầu không có recording
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Error"
+                  - type: object
+                    properties:
+                      availableRanges:
+                        type: array
+                        description: Các khoảng có dữ liệu, để client điều chỉnh yêu cầu
+                        items: { $ref: "#/components/schemas/TimeRange" }
+
   /recordings:
     get:
       summary: Danh sách segment recording (metadata, không phải byte)
       parameters:
-        - { name: cameraId, in: query, schema: { type: string } }
+        - { name: cameraId, in: query, schema: { $ref: "#/components/schemas/CameraId" } }
         - { name: from, in: query, schema: { type: string, format: date-time } }
         - { name: to, in: query, schema: { type: string, format: date-time } }
+        - name: merge
+          in: query
+          schema: { type: boolean, default: false }
+          description: >
+            Gộp các segment liền kề thành khoảng liên tục, tách ở chỗ có lỗ hổng
+            (camera từng offline). Dùng để vẽ timeline playback. Khi bật, response
+            là mảng `TimeRange` thay vì mảng `Recording`.
+        - name: deleteStatus
+          in: query
+          schema: { type: string, enum: [failed] }
+          description: >
+            `failed` trả về các row retention xoá file không thành công, kèm
+            `deleteError`. Đây là kênh để Control Plane hiển thị trạng thái/lỗi xoá.
       responses:
         "200":
           description: OK
           content:
             application/json:
               schema:
-                type: array
-                items: { $ref: "#/components/schemas/Recording" }
+                oneOf:
+                  - type: array
+                    items: { $ref: "#/components/schemas/Recording" }
+                  - type: array
+                    items: { $ref: "#/components/schemas/TimeRange" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
   /recordings/{id}:
     delete:
       summary: Xóa segment (retention enforcement / thủ công)
+      description: Idempotent — xoá lại một segment đã xoá vẫn trả 204.
       parameters:
-        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
       responses:
         "204": { description: No Content }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /recordings/event:
+    post:
+      summary: Báo sự kiện để cắt clip event từ recording continuous
+      description: >
+        Kênh duy nhất để kích hoạt event recording. Clip được cắt từ segment
+        continuous đã có — **không** mở kết nối RTSP thứ hai tới camera.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [cameraId, atTimestamp]
+              properties:
+                cameraId: { $ref: "#/components/schemas/CameraId" }
+                atTimestamp: { type: string, format: date-time }
+                preRollSec: { type: integer, default: 10, minimum: 0 }
+                postRollSec: { type: integer, default: 10, minimum: 0 }
+                retentionDays:
+                  type: integer
+                  nullable: true
+                  description: Retention riêng cho clip event; null = theo policy camera
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Recording" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: Không có recording tại thời điểm đó
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+
   /snapshot:
     post:
       summary: Chụp snapshot từ live hoặc playback
@@ -72,8 +236,12 @@ paths:
               type: object
               required: [cameraId]
               properties:
-                cameraId: { type: string }
-                atTimestamp: { type: string, format: date-time, nullable: true }
+                cameraId: { $ref: "#/components/schemas/CameraId" }
+                atTimestamp:
+                  type: string
+                  format: date-time
+                  nullable: true
+                  description: null = chụp từ live; có giá trị = chụp từ recording
                 watermark: { type: boolean, default: false }
       responses:
         "201":
@@ -81,11 +249,19 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Snapshot" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: Camera không tồn tại, hoặc không có recording tại atTimestamp
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: Camera offline (chỉ khi chụp từ live)
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+
   /snapshots:
     get:
       summary: Danh sách snapshot metadata
       parameters:
-        - { name: cameraId, in: query, schema: { type: string } }
+        - { name: cameraId, in: query, schema: { $ref: "#/components/schemas/CameraId" } }
       responses:
         "200":
           description: OK
@@ -94,6 +270,8 @@ paths:
               schema:
                 type: array
                 items: { $ref: "#/components/schemas/Snapshot" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
   /export:
     post:
       summary: Tạo job export MP4 (bất đồng bộ)
@@ -105,33 +283,55 @@ paths:
               type: object
               required: [cameraId, startTime, endTime]
               properties:
-                cameraId: { type: string }
+                cameraId: { $ref: "#/components/schemas/CameraId" }
                 startTime: { type: string, format: date-time }
                 endTime: { type: string, format: date-time }
                 format: { type: string, enum: [mp4], default: mp4 }
                 watermark: { type: boolean, default: false }
       responses:
         "202":
-          description: Accepted
+          description: Accepted — job đã vào hàng đợi
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ExportJob" }
+        "400":
+          description: Khoảng không hợp lệ hoặc vượt giới hạn (mặc định tối đa 2 giờ)
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "507":
+          description: Hết dung lượng lưu trữ — từ chối nhận job mới
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+
   /export/{jobId}:
     get:
       summary: Trạng thái job export
       parameters:
-        - { name: jobId, in: path, required: true, schema: { type: string } }
+        - { name: jobId, in: path, required: true, schema: { type: string, format: uuid } }
       responses:
         "200":
           description: OK
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ExportJob" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
   /recording-policies/{cameraId}:
     put:
       summary: Đặt chính sách recording + retention cho camera (Control Plane gọi)
+      description: >
+        Đổi `retentionDays` sẽ tính lại `expiresAt` cho các recording đã có của
+        camera đó trong cùng transaction — nếu không, siết retention sẽ không có
+        tác dụng với dữ liệu cũ.
+
+
+        **`storageType` khác `local` được chấp nhận và lưu lại, nhưng MVP vẫn ghi
+        xuống local disk.** `recordingPolicy.storageType` giữ ý định, còn
+        `Recording.storageType` luôn phản ánh nơi dữ liệu THỰC SỰ nằm. Hai giá trị
+        lệch nhau sẽ được cảnh báo qua metric.
       parameters:
-        - { name: cameraId, in: path, required: true, schema: { type: string } }
+        - { name: cameraId, in: path, required: true, schema: { $ref: "#/components/schemas/CameraId" } }
       requestBody:
         required: true
         content:
@@ -145,43 +345,162 @@ paths:
                 storageType: { type: string, enum: [local, nas, minio, s3] }
       responses:
         "200": { description: OK }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "501":
+          description: >
+            `mode` là `motion` hoặc `schedule` — policy được lưu nhưng chưa triển
+            khai trong MVP.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
 
 components:
   securitySchemes:
     bearerAuth: { type: http, scheme: bearer, bearerFormat: JWT }
+
+  responses:
+    BadRequest:
+      description: Tham số không hợp lệ
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    Unauthorized:
+      description: JWT thiếu, hỏng, hết hạn, hoặc sai iss/aud
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    NotFound:
+      description: Không tồn tại
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+
   schemas:
+    CameraId:
+      type: string
+      pattern: '^[a-zA-Z0-9_-]{1,64}$'
+      description: >
+        `ext_id` của Control Plane, không phải UUID nội bộ. Charset bị giới hạn vì
+        giá trị này trở thành tên MediaMTX path và thư mục ghi recording.
+      example: cam-ext-001
+
+    Error:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          description: Mã lỗi ổn định để client phân nhánh
+          example: camera_offline
+        message: { type: string, description: Mô tả cho người đọc }
+        details:
+          type: object
+          additionalProperties: true
+          nullable: true
+
+    TimeRange:
+      type: object
+      properties:
+        start: { type: string, format: date-time }
+        end: { type: string, format: date-time }
+        hasEvent:
+          type: boolean
+          description: Khoảng này có chứa clip event không (dùng cho jump-to-event)
+
     StreamSession:
       type: object
       properties:
-        streamId: { type: string }
+        streamId:
+          type: string
+          format: uuid
+          description: >
+            Định danh phiên. Thu hồi phiên này sẽ vô hiệu hoá signed URL ngay lập
+            tức, không cần chờ hết hạn.
         protocol: { type: string, enum: [webrtc, hls, mp4] }
-        url: { type: string }
+        url:
+          type: string
+          description: >
+            Signed URL trỏ TRỰC TIẾP tới media edge. Browser kết nối thẳng — byte
+            không bao giờ đi qua API service này.
         expiresAt: { type: string, format: date-time }
+
     Recording:
       type: object
       properties:
-        id: { type: string }
-        cameraId: { type: string }
+        id: { type: string, format: uuid }
+        cameraId: { $ref: "#/components/schemas/CameraId" }
         filePath: { type: string }
         startTime: { type: string, format: date-time }
         endTime: { type: string, format: date-time }
         duration: { type: integer, description: giây }
-        fileSize: { type: integer, description: bytes }
+        fileSize: { type: integer, format: int64, description: bytes }
         codec: { type: string }
-        storageType: { type: string, enum: [local, nas, minio, s3] }
+        resolution: { type: string }
+        fps: { type: integer }
+        recordingType: { type: string, enum: [continuous, event, motion, schedule] }
+        storageType:
+          type: string
+          enum: [local, nas, minio, s3]
+          description: Nơi dữ liệu THỰC SỰ nằm (không phải ý định trong policy)
+        expiresAt: { type: string, format: date-time, nullable: true }
+        metadataState:
+          type: string
+          enum: [provisional, confirmed]
+          description: >
+            `provisional` = quan sát đầu tiên, có thể chưa chính xác nếu segment
+            còn đang ghi. Sẽ được cập nhật khi file hoàn tất.
+        deletedAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: Soft delete — file đã xoá, metadata giữ lại để tra cứu
+        deleteError:
+          type: string
+          nullable: true
+          description: Lý do retention không xoá được file, để Control Plane hiển thị
+        deleteAttempts: { type: integer }
+
     Snapshot:
       type: object
       properties:
-        id: { type: string }
-        cameraId: { type: string }
+        id: { type: string, format: uuid }
+        cameraId: { $ref: "#/components/schemas/CameraId" }
         imagePath: { type: string }
-        url: { type: string, description: signed URL }
+        url: { type: string, description: "signed URL, có hạn" }
+        source: { type: string, enum: [live, playback] }
         createdAt: { type: string, format: date-time }
+        expiresAt: { type: string, format: date-time, nullable: true }
+
     ExportJob:
       type: object
       properties:
-        id: { type: string }
+        id: { type: string, format: uuid }
         status: { type: string, enum: [queued, processing, completed, failed] }
         outputPath: { type: string, nullable: true }
-        url: { type: string, nullable: true }
-        error: { type: string, nullable: true }
+        url: { type: string, nullable: true, description: signed URL khi completed }
+        error:
+          type: string
+          nullable: true
+          description: >
+            Mã phân biệt được, ví dụ `retention_deleted` khi segment nguồn bị thu
+            hồi giữa chừng — không phải lỗi ffmpeg thô.
+        expiresAt: { type: string, format: date-time, nullable: true }
+
+    WebSocketEvent:
+      type: object
+      description: >
+        Envelope chung cho mọi sự kiện phát qua `/ws`. Chỉ sự kiện hạ tầng.
+      required: [event, cameraId, timestamp]
+      properties:
+        event:
+          type: string
+          enum:
+            - stream.online
+            - stream.offline
+            - recording.started
+            - recording.finished
+            - export.completed
+            - snapshot.created
+        cameraId: { $ref: "#/components/schemas/CameraId" }
+        timestamp:
+          type: string
+          format: date-time
+          description: Luôn UTC (RFC3339)
+        data:
+          type: object
+          additionalProperties: true
+          description: Payload tuỳ loại sự kiện
