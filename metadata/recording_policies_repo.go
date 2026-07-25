@@ -97,6 +97,25 @@ UPDATE recordings
 	return saved, tag.RowsAffected(), nil
 }
 
+// Get đọc policy của một camera. ErrNotFound khi camera chưa có policy.
+func (r *RecordingPoliciesRepo) Get(ctx context.Context, cameraExtID string) (RecordingPolicy, error) {
+	const q = `
+SELECT p.mode, p.retention_days, p.custom_retention_days, p.storage_type, p.updated_at
+  FROM recording_policies p
+  JOIN cameras c ON c.id = p.camera_id
+ WHERE c.ext_id = $1`
+	p := RecordingPolicy{CameraExtID: cameraExtID}
+	err := r.db.Pool.QueryRow(ctx, q, cameraExtID).Scan(
+		&p.Mode, &p.RetentionDays, &p.CustomRetentionDays, &p.StorageType, &p.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return RecordingPolicy{}, ErrNotFound
+	}
+	if err != nil {
+		return RecordingPolicy{}, fmt.Errorf("đọc policy camera %q: %w", cameraExtID, err)
+	}
+	return p, nil
+}
+
 // ModesByCameraExtID trả về mode đang đặt của từng camera, khoá theo ext_id.
 //
 // Reconciler dùng nó để hội tụ cờ `record` của MediaMTX. Camera chưa có policy

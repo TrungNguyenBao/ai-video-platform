@@ -86,15 +86,11 @@ func ValidatePolicy(in PolicyInput) (metadata.RecordingPolicy, int, error) {
 		}
 	}
 
-	// customRetentionDays thắng khi cả hai cùng được gửi — nó là cái cụ thể hơn.
-	// Ràng buộc CHECK của migration 0004 cũng đòi ít nhất một trong hai khác NULL.
-	var effective int
-	switch {
-	case in.CustomRetentionDays != nil:
-		effective = *in.CustomRetentionDays
-	case in.RetentionDays != nil:
-		effective = *in.RetentionDays
-	default:
+	effective, ok := EffectiveRetentionDays(metadata.RecordingPolicy{
+		RetentionDays:       in.RetentionDays,
+		CustomRetentionDays: in.CustomRetentionDays,
+	})
+	if !ok {
 		return zero, 0, errors.New(
 			"phải đặt retentionDays hoặc customRetentionDays: không có hạn lưu trữ thì " +
 				"expires_at là NULL và retention không bao giờ dọn được camera này")
@@ -117,6 +113,22 @@ func ValidatePolicy(in PolicyInput) (metadata.RecordingPolicy, int, error) {
 		CustomRetentionDays: in.CustomRetentionDays,
 		StorageType:         storage,
 	}, effective, nil
+}
+
+// EffectiveRetentionDays trả về số ngày THỰC SỰ dùng để tính expires_at.
+//
+// customRetentionDays thắng khi cả hai cùng có — nó là cái cụ thể hơn. ok=false
+// khi không có giá trị nào: khi đó expires_at phải để NULL chứ không được đoán,
+// vì đoán sai theo hướng ngắn là xoá dữ liệu sớm.
+func EffectiveRetentionDays(p metadata.RecordingPolicy) (int, bool) {
+	switch {
+	case p.CustomRetentionDays != nil:
+		return *p.CustomRetentionDays, true
+	case p.RetentionDays != nil:
+		return *p.RetentionDays, true
+	default:
+		return 0, false
+	}
 }
 
 // WarnStorageMismatch ghi cảnh báo khi ý định lưu trữ khác thực tế.
