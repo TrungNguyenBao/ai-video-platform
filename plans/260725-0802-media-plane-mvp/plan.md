@@ -349,7 +349,28 @@ MediaMTX **v1.19.3**.
 - **S5 (cơ chế reconnect)** — camera giả *push* RTSP, camera thật được MediaMTX *pull*. Hai chế
   độ khác nhau hoàn toàn; đo bằng push là đo sai thứ. **Chặn P1.**
 
+## Nợ kỹ thuật đã ghi nhận (từ code review P1, P2)
+
+Đã quyết định hoãn có ý thức. Không cái nào đang lộ dữ liệu, nhưng cái nào cũng
+sẽ đắt hơn nếu để tới lúc chuẩn bị production.
+
+| # | Nợ | Phát sinh | Trả ở |
+|---|---|---|---|
+| 1 | **`media-files` chưa thực sự có auth.** `/internal/auth` chỉ hiểu body của MediaMTX; Caddy `forward_auth` gửi GET, body rỗng, đích trong `X-Forwarded-Uri`. Fail closed nên chưa lộ gì, nhưng snapshot/export sẽ 401 100% khi P5 chạy | P2 | **P5** |
+| 2 | **Cổng MediaMTX hardcode** (8889/8888) trong khi scheme/host là config. `MEDIA_PUBLIC_SCHEME=https` cho ra URL chỉ chạy nếu TLS đúng hai cổng đó | P2 | Trước production |
+| 3 | **`stream_sessions` + `signed_url_audits` phình vô hạn**, chưa có dọn dẹp, `stream_sessions` chỉ index theo `camera_id` | P2 | **P6** (gộp vào retention job) |
+| 4 | **`Revoke()` không có endpoint nào gọi.** Thu hồi phiên — cơ chế cả thiết kế dựa vào — hiện chỉ làm được bằng SQL tay | P2 | P4 hoặc sớm hơn |
+| 5 | **Không có `DELETE /media/cameras/{id}`.** `reapOrphans` là code nguy hiểm nhất P1 (cắt kết nối RTSP đang chạy) mà không có đường kích hoạt hợp lệ | P1 | Chưa xếp |
+| 6 | `metadata` và `websocket` chưa có test | P1 | Chưa xếp |
+| 7 | `code` chưa enforce `maxLength: 128`; request sai method trả 405 không theo schema `Error` | P1 | Chưa xếp |
+
 ## Câu hỏi còn mở
+
+0. **TTL 5 phút ngắn hơn một phiên xem.** WebRTC không sao (auth một lần lúc setup),
+   nhưng **HLS xác thực lại mỗi segment** — tới phút thứ 5 segment bắt đầu 401 và
+   không có đường gia hạn. Cần chốt: Control Plane cấp lại khi gặp 401, hay thêm
+   `POST /media/live/{streamId}/renew`? Chưa chặn phase nào vì auth hook đang tắt,
+   nhưng **chặn việc bật enforcement**.
 
 1. **Body lỗi chuẩn** cho taxonomy `400/401/404/409/507`. Chưa chốt format. Không chặn P0/P1 —
    nhưng nên chốt trước P2 để Control Plane và media-api không phân kỳ. Đề xuất: RFC 7807
