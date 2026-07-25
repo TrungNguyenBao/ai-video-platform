@@ -50,7 +50,16 @@ lại liệt kê test "nonce trùng" — một test cho hành vi không tồn t�
 `/internal/auth` tra `streamId` trong `stream_sessions` → **revoke được** bằng cách set state.
 
 ### `POST :8081/internal/auth`
-- Yêu cầu header `X-Internal-Secret` (constant-time compare). Thiếu/sai → 401 + rate limit.
+- Yêu cầu secret (constant-time compare). Thiếu/sai → 401 + rate limit.
+  <!-- Updated: P0 spike - MediaMTX khong dat duoc custom header -->
+  **Hai đường vào, vì hai caller có khả năng khác nhau** (đo ở spike P0):
+
+  | Caller | Cách gửi secret |
+  |---|---|
+  | Caddy (`media-files`) | header `X-Internal-Secret` qua `header_up` |
+  | MediaMTX | query param `?s=<secret>` nhúng trong `authHTTPAddress` — MediaMTX **không đặt được custom header**, nhưng gửi nguyên URL đã cấu hình gồm cả query |
+
+  `api.RequireInternalSecret` đã hỗ trợ cả hai. Header sai + query đúng vẫn bị từ chối.
 - Nhận payload MediaMTX gửi — **hình dạng chính xác lấy từ spike S4a**, không đoán.
 - Verify: HMAC (constant-time) → `exp` → `path` khớp → `action` khớp → tra `streamId` trong
   `stream_sessions`, state phải ∈ {`initializing`,`online`}, `expires_at` chưa qua.

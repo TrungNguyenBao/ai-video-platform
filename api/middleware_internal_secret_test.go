@@ -50,6 +50,49 @@ func TestRequireInternalSecret(t *testing.T) {
 	}
 }
 
+func TestRequireInternalSecret_AcceptsQueryParam(t *testing.T) {
+	// Đường MediaMTX phải dùng: nó không đặt được custom header, chỉ cấu hình
+	// được authHTTPAddress. Đo ở spike P0: MediaMTX gửi nguyên URL kèm query.
+	const secret = "correct-horse-battery-staple-32ch"
+	h := RequireInternalSecret(secret, okHandler())
+
+	cases := []struct {
+		name  string
+		query string
+		want  int
+	}{
+		{"query đúng", "?" + InternalSecretQueryParam + "=" + secret, http.StatusOK},
+		{"query sai", "?" + InternalSecretQueryParam + "=nope", http.StatusUnauthorized},
+		{"không có query", "", http.StatusUnauthorized},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/internal/auth"+c.query, nil)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != c.want {
+				t.Errorf("status = %d, want %d", rec.Code, c.want)
+			}
+		})
+	}
+}
+
+func TestRequireInternalSecret_HeaderTakesPrecedenceOverQuery(t *testing.T) {
+	// Header sai + query đúng phải bị TỪ CHỐI. Nếu fallback sang query khi header
+	// có mặt nhưng sai, một caller cấu hình nhầm sẽ lọt qua một cách âm thầm.
+	const secret = "correct-horse-battery-staple-32ch"
+	h := RequireInternalSecret(secret, okHandler())
+
+	req := httptest.NewRequest(http.MethodPost, "/internal/auth?"+InternalSecretQueryParam+"="+secret, nil)
+	req.Header.Set(InternalSecretHeader, "wrong")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusUnauthorized {
+		t.Errorf("header sai + query đúng = %d, phải là 401", rec.Code)
+	}
+}
+
 func TestRequireInternalSecret_DoesNotEchoSecret(t *testing.T) {
 	// Body lỗi không được phản chiếu giá trị nhận được — nó có thể là secret thật
 	// bị gõ nhầm chỗ, và endpoint này vốn đã là oracle.

@@ -197,6 +197,31 @@ sampler riêng. Chi phí phát sinh gần bằng 0.
   lệnh `wget`. Reconcile vẫn chạy song song ở cả hai nhánh theo thiết kế P3.
 - **P4: nhánh A** (playback server `:9996`), do S4b xác nhận có enforce auth.
 
+### 2c. MediaMTX xác thực với `/internal/auth` bằng cách nào (đo bổ sung)
+MediaMTX **không đặt được custom header** khi gọi auth hook — nó chỉ có một tuỳ chọn
+`authHTTPAddress`. Câu hỏi: secret nhét vào URL có tới nơi không?
+
+Cấu hình `authHTTPAddress: http://authprobe:9099/auth/SECRET-IN-PATH?s=SECRET-IN-QUERY`,
+probe ghi lại:
+```
+HOOK-CALLED path=/auth/SECRET-IN-PATH?s=SECRET-IN-QUERY
+            body={"action":"read","protocol":"hls","path":"cam-test","query":"token=X",...}
+HOOK-CALLED path=/auth/SECRET-IN-PATH?s=SECRET-IN-QUERY
+            body={"action":"read","protocol":"webrtc",...}
+```
+
+**MediaMTX gửi nguyên URL đã cấu hình, gồm cả path segment lẫn query string.** Nên
+xác thực được bằng `?s=<INTERNAL_HOOK_SECRET>`, không cần header, không cần proxy.
+
+`api.RequireInternalSecret` nhận secret từ header **hoặc** query param — Caddy dùng
+header (`header_up`), MediaMTX dùng query. Header sai + query đúng vẫn bị từ chối, để
+một caller cấu hình nhầm không lọt qua âm thầm.
+
+> Lần đo đầu tiên probe không nhận được gì và tôi suýt kết luận MediaMTX không gọi.
+> Nguyên nhân thật: HLS trả 302 (cookieCheck) và tôi không follow redirect — auth xảy
+> ra ở request sau. Đây đúng là lý do spike phải đo bằng bằng chứng chứ không bằng
+> lần thử đầu tiên.
+
 ### 3. Topology đổi: media-api chạy container
 Host không có Go và không có ffmpeg. media-api chuyển vào container cùng network với MediaMTX.
 **Việc này xoá bỏ hoàn toàn finding Critical #1 của red team**: không còn `host.docker.internal`,
