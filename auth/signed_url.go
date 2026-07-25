@@ -36,6 +36,12 @@ type signedClaims struct {
 	StreamID string `json:"s"`
 }
 
+// MaxTokenTTL là hạn tối đa mà một token được phép mang.
+//
+// Áp ở cả Sign lẫn Verify: token là thứ duy nhất còn phân quyền theo camera, nên
+// hạn dài là cửa sổ phát lại dài tương ứng.
+const MaxTokenTTL = time.Hour
+
 // SignedURLSigner ký và kiểm token cho signed URL.
 type SignedURLSigner struct {
 	secret []byte
@@ -61,6 +67,9 @@ var (
 func (s *SignedURLSigner) Sign(path string, action Action, streamID string, ttl time.Duration) (string, error) {
 	if path == "" || streamID == "" {
 		return "", errors.New("path và streamID bắt buộc")
+	}
+	if ttl <= 0 || ttl > MaxTokenTTL {
+		return "", fmt.Errorf("ttl phải trong khoảng (0, %s], nhận %s", MaxTokenTTL, ttl)
 	}
 	payload, err := json.Marshal(signedClaims{
 		Path:     path,
@@ -98,8 +107,16 @@ func (s *SignedURLSigner) Verify(token, wantPath string, wantAction Action) (str
 		return "", ErrTokenMalformed
 	}
 
-	if time.Now().Unix() >= c.Expires {
+	now := time.Now().Unix()
+	if now >= c.Expires {
 		return "", ErrTokenExpired
+	}
+	// Chặn trên cho hạn token. Giới hạn ở config chỉ bảo vệ đường cấp phiên live;
+	// P4 (playback) và P5 (download) dùng chung signer này, và một lỗi lập trình
+	// ký ra token hạn 10 năm sẽ không có gì bắt được. Kiểm ở tầng verify là chỗ
+	// duy nhất mọi đường cấp đều đi qua.
+	if c.Expires-now > int64(MaxTokenTTL/time.Second) {
+		return "", ErrTokenScope
 	}
 	// So sánh path chính xác, không phải tiền tố: token cho `mp_cam-1` không được
 	// dùng cho `mp_cam-10`.

@@ -41,7 +41,10 @@ srt: no
 # Bật ở P2 sau khi S4a ghi được nguyên văn body hook gửi.
 #
 # authMethod: http
-# authHTTPAddress: http://media-api:8081/internal/auth
+# authHTTPAddress: http://media-api:8081/internal/auth?s=${INTERNAL_HOOK_SECRET}
+#   ^ ?s= BẮT BUỘC. MediaMTX không đặt được custom header (spike S4a), còn
+#     /internal/* từ chối mọi request thiếu secret. Bỏ nó ra là 401 trên MỌI
+#     lượt xem của MỌI camera, và triệu chứng trông y hệt lỗi ký token.
 # authHTTPExclude:
 #   - action: publish     # camera publish nội bộ, không qua signed URL
 # Đo ở spike S4a/S4b (xem plans/reports/spike-260725-mediamtx-capability-report.md):
@@ -55,7 +58,10 @@ srt: no
 # vào endpoint chưa có sẽ khiến mọi request bị từ chối một cách khó chẩn đoán.
 #
 # authMethod: http
-# authHTTPAddress: http://media-api:8081/internal/auth
+# authHTTPAddress: http://media-api:8081/internal/auth?s=${INTERNAL_HOOK_SECRET}
+#   ^ ?s= BẮT BUỘC. MediaMTX không đặt được custom header (spike S4a), còn
+#     /internal/* từ chối mọi request thiếu secret. Bỏ nó ra là 401 trên MỌI
+#     lượt xem của MỌI camera, và triệu chứng trông y hệt lỗi ký token.
 # authHTTPExclude:
 #   - action: publish   # camera publish nội bộ, không đi qua signed URL
 #   - action: api       # media-api gọi control API bằng network nội bộ

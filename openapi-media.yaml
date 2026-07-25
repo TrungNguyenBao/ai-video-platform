@@ -74,6 +74,7 @@ paths:
           description: cameraId sai định dạng, hoặc streamUrl sai scheme/ngoài allowlist
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/RateLimited" }
 
   /ws:
     get:
@@ -87,6 +88,7 @@ paths:
       responses:
         "101": { description: Switching Protocols }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/RateLimited" }
 
   /live/{cameraId}:
     get:
@@ -105,11 +107,15 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/StreamSession" }
+        "400":
+          description: cameraId sai định dạng, hoặc protocol không phải webrtc/hls
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "404": { $ref: "#/components/responses/NotFound" }
         "409":
           description: Camera đang offline — không cấp URL rác
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
 
   /playback:
     get:
@@ -367,6 +373,14 @@ components:
       content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
     NotFound:
       description: Không tồn tại
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    RateLimited:
+      description: >
+        Quá nhiều request từ cùng một IP. Áp cho toàn bộ API public.
+      headers:
+        Retry-After:
+          schema: { type: string }
+          description: Số giây nên chờ trước khi thử lại
       content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
 
   schemas:

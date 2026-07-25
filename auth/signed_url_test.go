@@ -1,6 +1,8 @@
 package auth
 
 import (
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -68,11 +70,49 @@ func TestVerify_RejectsTamperedPayload(t *testing.T) {
 	}
 }
 
+// craft dựng token với exp tuỳ ý, bỏ qua kiểm tra TTL của Sign.
+// Mô phỏng kẻ tấn công có khoá ký, hoặc một lỗi lập trình ở phase sau.
+func craft(t *testing.T, s *SignedURLSigner, path string, a Action, streamID string, exp int64) string {
+	t.Helper()
+	payload, err := json.Marshal(signedClaims{Path: path, Action: a, Expires: exp, StreamID: streamID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc := base64.RawURLEncoding.EncodeToString(payload)
+	return enc + "." + s.mac(enc)
+}
+
 func TestVerify_RejectsExpired(t *testing.T) {
 	s := newSigner(t)
-	tok, _ := s.Sign("mp_cam-1", ActionRead, "s1", -time.Second)
+	tok := craft(t, s, "mp_cam-1", ActionRead, "s1", time.Now().Add(-time.Second).Unix())
 	if _, err := s.Verify(tok, "mp_cam-1", ActionRead); !errors.Is(err, ErrTokenExpired) {
 		t.Errorf("token hết hạn: err = %v, want ErrTokenExpired", err)
+	}
+}
+
+func TestSign_RejectsTTLOutsideBounds(t *testing.T) {
+	s := newSigner(t)
+	for _, ttl := range []time.Duration{0, -time.Second, MaxTokenTTL + time.Second, 24 * time.Hour} {
+		if _, err := s.Sign("mp_cam-1", ActionRead, "s1", ttl); err == nil {
+			t.Errorf("Sign chấp nhận ttl=%s", ttl)
+		}
+	}
+}
+
+func TestVerify_RejectsExcessiveLifetime(t *testing.T) {
+	// Giới hạn TTL ở config chỉ bảo vệ đường cấp phiên live. P4 (playback) và P5
+	// (download) dùng chung signer, nên chặn trên phải nằm ở tầng verify — chỗ
+	// duy nhất mọi đường cấp đều đi qua.
+	s := newSigner(t)
+	for _, exp := range []int64{
+		time.Now().Add(2 * MaxTokenTTL).Unix(),
+		9999999999, // năm 2286
+		1<<62 - 1,  // gần tràn
+	} {
+		tok := craft(t, s, "mp_cam-1", ActionRead, "s1", exp)
+		if _, err := s.Verify(tok, "mp_cam-1", ActionRead); err == nil {
+			t.Errorf("token hạn tới %d được chấp nhận", exp)
+		}
 	}
 }
 

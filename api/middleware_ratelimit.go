@@ -61,6 +61,20 @@ func (l *rateLimiter) allow(key string) bool {
 	return true
 }
 
+// refund trả lại một token cho key.
+//
+// Dùng khi chỉ muốn tính THẤT BẠI: gọi allow() trước, refund() nếu request hoá
+// ra hợp lệ. Giới hạn tổng số request trên listener nội bộ là sai — mọi lời gọi
+// hợp lệ đến từ đúng một container, nên bucket theo IP thoái hoá thành một bucket
+// toàn cục và việc vượt ngưỡng sẽ chặn luôn luồng xem hợp lệ.
+func (l *rateLimiter) refund(key string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if b, ok := l.buckets[key]; ok && b.tokens < l.burst {
+		b.tokens++
+	}
+}
+
 // cleanup xoá bucket đã đầy lại (không còn mang thông tin) để map không phình
 // vô hạn theo số IP từng gọi.
 func (l *rateLimiter) cleanup() {

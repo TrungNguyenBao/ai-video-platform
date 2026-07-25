@@ -149,11 +149,13 @@ func run() error {
 	// gửi GET. Khoá cứng POST khiến Caddy nhận 405 thay vì 401 — vẫn fail-closed
 	// nhưng che mất nguyên nhân thật khi chẩn đoán.
 	//
-	// Rate limit ở đây là bắt buộc, không phải tuỳ chọn: endpoint này trả 200 hoặc
-	// 401 cho một token bất kỳ — chính là oracle kẻ tấn công cần để dò.
+	// KHÔNG bọc RateLimit ở đây. HLS xác thực lại mỗi segment và mỗi part, và mọi
+	// lời gọi hợp lệ đến từ đúng một container — giới hạn theo IP sẽ thoái hoá
+	// thành một bucket toàn cục rồi từ chối chính luồng xem hợp lệ, mà MediaMTX
+	// hiểu mọi non-200 là CẤM. Handler tự giới hạn theo số lần THẤT BẠI.
 	internalMux.Handle("/internal/auth", api.RequireInternalSecret(
 		cfg.InternalHookSecret,
-		api.RateLimit(50, 100, api.NewInternalAuthHandler(signer, sessionsRepo)),
+		api.NewInternalAuthHandler(signer, sessionsRepo),
 	))
 
 	// --- Listener public ---

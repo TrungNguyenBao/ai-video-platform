@@ -49,8 +49,10 @@ func NewSessionsRepo(db *DB) *SessionsRepo { return &SessionsRepo{db: db} }
 // Cùng transaction là bắt buộc: CLAUDE.md yêu cầu audit mọi lần cấp phát. Tách
 // ra hai lệnh riêng thì một lỗi giữa chừng sẽ để lại phiên dùng được mà không có
 // vết audit — đúng trường hợp mà audit tồn tại để bắt.
+// streamID do caller sinh và truyền vào: token phải được ký TRƯỚC khi ghi DB,
+// nếu không một lỗi ký sẽ để lại phiên sống cho URL chưa từng trao đi.
 func (r *SessionsRepo) Issue(
-	ctx context.Context, cameraID, protocol string, ttl time.Duration, a AuditEntry,
+	ctx context.Context, streamID, cameraID, protocol string, ttl time.Duration, a AuditEntry,
 ) (StreamSession, error) {
 	tx, err := r.db.Pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
@@ -61,10 +63,10 @@ func (r *SessionsRepo) Issue(
 	expiresAt := time.Now().UTC().Add(ttl)
 	var s StreamSession
 	err = tx.QueryRow(ctx, `
-INSERT INTO stream_sessions (camera_id, protocol, state, expires_at)
-VALUES ($1, $2, 'initializing', $3)
+INSERT INTO stream_sessions (id, camera_id, protocol, state, expires_at)
+VALUES ($1, $2, $3, 'initializing', $4)
 RETURNING id, camera_id, protocol, state, expires_at`,
-		cameraID, protocol, expiresAt,
+		streamID, cameraID, protocol, expiresAt,
 	).Scan(&s.ID, &s.CameraID, &s.Protocol, &s.State, &s.ExpiresAt)
 	if err != nil {
 		return StreamSession{}, fmt.Errorf("tạo stream session: %w", err)

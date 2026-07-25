@@ -14,6 +14,7 @@ import (
 	"github.com/ai-retail/ai-video-platform/auth"
 	"github.com/ai-retail/ai-video-platform/gateway"
 	"github.com/ai-retail/ai-video-platform/metadata"
+	"github.com/google/uuid"
 )
 
 // Cổng MediaMTX theo deploy/mediamtx.yml. Đổi ở đó thì phải đổi ở đây.
@@ -90,15 +91,21 @@ func (i *Issuer) Issue(
 		return Session{}, ErrCameraOffline
 	}
 
-	audit.Action = string(auth.ActionRead)
-	audit.Protocol = string(proto)
-	sess, err := i.sessions.Issue(ctx, cam.ID, string(proto), i.ttl, audit)
+	// Ký TRƯỚC khi ghi DB. Ngược lại, một lỗi ký sẽ để lại phiên còn sống và một
+	// dòng audit cho URL chưa từng được trao đi — đúng kiểu "audit không khớp thực
+	// tế" mà transaction trong Issue tồn tại để ngăn.
+	//
+	// streamID phải có trước khi ký, nên sinh ở đây rồi truyền xuống DB.
+	path := gateway.PathName(cameraExtID)
+	streamID := uuid.NewString()
+	token, err := i.signer.Sign(path, auth.ActionRead, streamID, i.ttl)
 	if err != nil {
 		return Session{}, err
 	}
 
-	path := gateway.PathName(cameraExtID)
-	token, err := i.signer.Sign(path, auth.ActionRead, sess.ID, i.ttl)
+	audit.Action = string(auth.ActionRead)
+	audit.Protocol = string(proto)
+	sess, err := i.sessions.Issue(ctx, streamID, cam.ID, string(proto), i.ttl, audit)
 	if err != nil {
 		return Session{}, err
 	}
