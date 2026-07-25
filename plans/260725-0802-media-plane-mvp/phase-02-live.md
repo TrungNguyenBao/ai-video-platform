@@ -13,6 +13,24 @@ dependencies: [1]
 MediaMTX, HLS fallback. Xây `auth/signed_url.go` — thành phần dùng chung cho P4 và P5.
 Đo và chứng minh độ trễ < 1s LAN, khởi tạo < 3s.
 
+## Quyết định phạm vi (2026-07-25)
+
+**Giữ signed URL, hoãn bật auth hook MediaMTX.**
+
+| Làm ở P2 | Hoãn |
+|---|---|
+| `auth/signed_url.go` (Sign/Verify), `/internal/auth` verify thật, audit persisted, rate limit | `mediamtx.yml` giữ `authMethod: internal` — browser xem live/playback **không cần token** |
+
+Lý do giữ signed URL dù chưa enforce ở MediaMTX:
+- `media-files` (Caddy) **vẫn enforce** qua `forward_auth`. Bỏ signed URL thì phải tắt luôn
+  `forward_auth`, và toàn bộ snapshot/export thành tải tự do — tái tạo đúng lỗ hổng H-2 đã vá.
+- P4 và P5 đều dựng trên `auth/signed_url.go`. Bỏ ở đây sinh ra hai định dạng token phân kỳ.
+- Chi phí thấp: ~120 dòng + test. Phần tốn thời gian của P2 là đo latency và dựng player.
+
+**Bật enforcement sau này = sửa 3 dòng** trong `mediamtx.yml` (`authMethod: http` +
+`authHTTPAddress` kèm `?s=<secret>` + `authHTTPExclude`). Rủi ro hiện tại được chặn bằng
+mọi port bind `127.0.0.1`. **Đây là nợ kỹ thuật có điều kiện, phải trả trước production.**
+
 ## Requirements
 
 ### Functional

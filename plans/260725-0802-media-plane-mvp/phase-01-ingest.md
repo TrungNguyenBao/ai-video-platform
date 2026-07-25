@@ -21,7 +21,19 @@ Thiết lập nền tảng authentication (JWT + `iss`/`aud`) cho toàn bộ API
 - `GET /media/ws` (**mở rộng #4**): WebSocket cho Control Plane, xác thực JWT, nhận event.
 - Tạo/cập nhật MediaMTX path qua control API `:9997`.
 - Đúng **1** kết nối RTSP tới camera bất kể số viewer: `sourceOnDemand: false`.
-- Reconnect: dùng cơ chế **đã xác định ở spike S5**, có tên cụ thể trong code + config.
+- Reconnect: **MediaMTX có sẵn vòng retry cho RTSP source**, không cần media-api can thiệp.
+  <!-- Updated: P0 spike S5 - do that o che do pull -->
+  Số đo thật (spike S5, chế độ pull — chế độ camera thật dùng):
+
+  | | Giá trị |
+  |---|---|
+  | Cadence retry | **12–13s**, đều đặn, không backoff, không bỏ cuộc |
+  | Thời gian phục hồi | **~10s** sau khi nguồn sống lại, tự động |
+  | Config điều khiển | Không có key riêng. Cadence ≈ `readTimeout` (10s) + dial |
+  | Tín hiệu | `ready` trong `GET /v3/paths/list` lật False/True tự động |
+
+  **`sourceOnDemandCloseAfter` KHÔNG phải cơ chế reconnect** — plan cũ ghi vậy là sai. Nó chỉ
+  chi phối source *on-demand*, vô tác dụng khi `sourceOnDemand: false`.
 - Giám sát trạng thái, phát `stream.online`/`stream.offline`.
 
 ### Authentication (JWT tối giản — không có authz scope camera)
@@ -115,8 +127,8 @@ bị cắt giữa chừng, sinh 6 file cụt mà P3 sẽ ingest thành metadata 
 - [ ] `PUT /media/cameras/{id}` hai lần → 1 row DB, 1 path MediaMTX.
 - [ ] 6 camera → đúng 6 path, đúng **6** kết nối RTSP (verify `GET /v3/paths/list` + log MediaMTX).
 - [ ] Kill nguồn RTSP → `stream.offline` trong ≤ 5s. Bật lại → `stream.online`, **không** restart service.
-- [ ] **Reconnect có số**: nguồn chết 10 phút → phục hồi trong ≤ N giây (N từ spike S5), gap
-      hiện trong `cameras.last_state_at`.
+- [ ] **Reconnect có số**: nguồn chết 10 phút → phục hồi trong **≤ 15s** (spike S5 đo 10s + biên),
+      gap hiện trong `cameras.last_state_at`. Test ở chế độ **pull**, không phải push.
 - [ ] Không JWT / JWT hết hạn / sai `iss` / sai `aud` → **401**. Test cả 4 trường hợp riêng
       (đặc biệt `iss`/`aud` — dễ bị bỏ qua vì token vẫn hợp lệ về mặt chữ ký).
 - [ ] `PUT /media/cameras/..%2F..%2Fetc` → **400**, không tạo path.

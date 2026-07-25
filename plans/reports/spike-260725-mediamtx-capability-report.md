@@ -16,7 +16,7 @@ Mọi kết luận dưới đây dựa trên curl output / log / ls thật. Khô
 | S3 hook segment-complete | **CÓ, nhưng image mặc định không chạy được** | Bắt buộc tag `-ffmpeg`; hook dùng `wget` |
 | S4a auth hook forward query | **CÓ** — nhưng trường `token` **luôn rỗng** | Phải parse token từ `query`, KHÔNG đọc `token` |
 | S4b auth hook trên `:9996` | **CÓ enforce** | **P4 nhánh A an toàn** — bác bỏ rủi ro kho recording lộ |
-| S5 cơ chế reconnect | **CHƯA ĐO ĐÚNG** (cần nguồn pull) | Còn treo — xem "Chưa trả lời" |
+| S5 cơ chế reconnect | **ĐÃ ĐO** (chế độ pull): retry ~12–13s, phục hồi ~10s | P1 mở khoá. `sourceOnDemandCloseAfter` là sai |
 | S6 PATCH runtime per-path | **CÓ** (HTTP 200, giá trị đổi thật) | P3 patch record config qua API được |
 | S7 metrics FPS/bitrate | **KHÔNG CÓ FPS, KHÔNG CÓ BITRATE** | P7 phải tự tính/tự đo — xem chi tiết |
 
@@ -235,7 +235,52 @@ không còn lệch không gian tên đường dẫn (`STORAGE_ROOT == STORAGE_CO
 | # | Câu | Chặn phase | Vì sao chưa đo được |
 |---|---|---|---|
 | S2 | Tốc độ 2x/4x làm ở client hay server? | **P4** | Cần browser thật đặt `video.playbackRate` và quan sát giật/desync. Không đo được bằng curl. **Kèm rủi ro mới:** `Accept-Ranges: none` nghĩa là player không tua được kiểu thông thường — S2 phải đo cùng ràng buộc đó |
-| S5 | Cơ chế + cadence reconnect | **P1** | Camera giả **push** RTSP vào MediaMTX. Camera thật được MediaMTX **pull** (`stream_url` là source). Hai chế độ reconnect khác nhau hoàn toàn. Đo bằng push là đo sai thứ |
+*(S5 đã được đo bổ sung — xem mục "S5" bên dưới. Chỉ còn S2 treo.)*
+
+---
+
+## S5 — Cơ chế reconnect (đo ở chế độ PULL)
+
+Camera thật được MediaMTX **pull** (`stream_url` là source), không phải push. Lần đo trước dùng
+camera giả push nên đo sai chế độ. Lần này dựng `rtsp-origin` (một MediaMTX độc lập) đóng vai
+camera, rồi cho MediaMTX chính pull từ đó:
+
+```
+POST /v3/config/paths/add/cam-pull
+     {"source":"rtsp://rtsp-origin:8554/live","sourceOnDemand":false,"record":false}
+→ ready=True  source=rtspSource
+```
+
+### Mất nguồn — cadence retry
+```
+08:46:03 INF [path cam-pull] [RTSP source] started
+08:46:03 INF [path cam-pull] stream is available and online, 1 track (H264)
+08:46:23 ERR [path cam-pull] [RTSP source] EOF                       ← giết nguồn
+08:46:36 ERR [path cam-pull] [RTSP source] dial tcp: ... no such host
+08:46:48 ERR [path cam-pull] [RTSP source] dial tcp: ... no such host
+08:47:01 ERR [path cam-pull] [RTSP source] dial tcp: ... no such host
+→ ready=False
+```
+Khoảng cách: **~13s, ~12s, ~13s**. Retry đều đặn, không backoff, không bỏ cuộc.
+
+### Khôi phục nguồn
+```
+PHUC HOI sau 10s (khong restart media-api, khong can thiep)
+```
+
+### Kết luận
+- **Cơ chế:** MediaMTX có vòng retry sẵn cho RTSP source. Cadence ≈ `readTimeout` (10s) cộng
+  thời gian dial ≈ **12–13s**. Phục hồi **~10s** sau khi nguồn sống lại.
+- **Không có config key riêng cho retry interval.** Toàn bộ key liên quan ở global config:
+  `readTimeout=10s`, `writeTimeout=10s`. Muốn retry nhanh hơn phải giảm `readTimeout`.
+- **`sourceOnDemandCloseAfter` KHÔNG phải cơ chế reconnect** — plan cũ ghi vậy là sai. Nó chỉ
+  chi phối source *on-demand*, và với `sourceOnDemand: false` thì hoàn toàn vô tác dụng.
+- **`ready` là tín hiệu đáng tin** cho reconciler P1: nó lật False khi mất nguồn và True khi
+  phục hồi, tự động.
+
+### Ảnh hưởng P1
+Tiêu chí "nguồn chết 10 phút → phục hồi trong ≤ N giây" giờ có N cụ thể: **≤ 15s** (10s đo được
++ biên). Debounce 2 tick × 2s của reconciler nằm gọn dưới cadence 12–13s nên không gây flap.
 
 Ghi nhận thêm: `fake-cam` (ffmpeg) **thoát hẳn** khi MediaMTX restart, không tự kết nối lại.
 Đó là hành vi của ffmpeg, không phải của MediaMTX — nhưng nó nhắc rằng mọi kết luận về
