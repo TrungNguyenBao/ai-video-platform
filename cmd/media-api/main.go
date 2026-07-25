@@ -32,6 +32,7 @@ import (
 	"github.com/ai-retail/ai-video-platform/live"
 	"github.com/ai-retail/ai-video-platform/metadata"
 	"github.com/ai-retail/ai-video-platform/monitoring"
+	"github.com/ai-retail/ai-video-platform/recording"
 	"github.com/ai-retail/ai-video-platform/storage"
 	"github.com/ai-retail/ai-video-platform/websocket"
 )
@@ -122,7 +123,11 @@ func run() error {
 	hub := websocket.NewHub()
 	camerasRepo := metadata.NewCamerasRepo(db)
 	sessionsRepo := metadata.NewSessionsRepo(db)
-	reconciler := gateway.NewReconciler(mtx, camerasRepo, hub.PublishFunc())
+	policiesRepo := metadata.NewRecordingPoliciesRepo(db)
+
+	// Reconciler cũng hội tụ cờ record: handler policy chỉ ghi ý định vào DB.
+	reconciler := gateway.NewReconciler(
+		mtx, camerasRepo, recording.NewRecordStateSource(policiesRepo), hub.PublishFunc())
 
 	// Nạp trạng thái đã biết để restart không phát lại event cho mọi camera.
 	if err := reconciler.SeedFromDB(ctx); err != nil {
@@ -165,10 +170,11 @@ func run() error {
 	)
 
 	publicMux := api.NewPublicMux(api.PublicDeps{
-		Verifier: verifier,
-		Cameras:  api.NewCamerasHandler(camerasRepo, cfg.CameraHostAllowlist),
-		Live:     api.NewLiveHandler(liveIssuer),
-		WS:       hub.Handler(),
+		Verifier:          verifier,
+		Cameras:           api.NewCamerasHandler(camerasRepo, cfg.CameraHostAllowlist),
+		Live:              api.NewLiveHandler(liveIssuer),
+		RecordingPolicies: api.NewRecordingPoliciesHandler(policiesRepo),
+		WS:                hub.Handler(),
 	})
 
 	internalSrv := newServer(cfg.InternalAddr, internalMux)

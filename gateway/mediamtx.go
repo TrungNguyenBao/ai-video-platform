@@ -59,6 +59,10 @@ func ExtIDFromPath(pathName string) (string, bool) {
 type ConfiguredPath struct {
 	Name   string `json:"name"`
 	Source string `json:"source"`
+	// Record là cờ ghi đang có hiệu lực. Reconciler cần nó để phát hiện MediaMTX
+	// đã mất cấu hình record — path tạo qua control API không tồn tại sau khi
+	// MediaMTX khởi động lại.
+	Record bool `json:"record"`
 }
 
 // PathState là trạng thái runtime của một path.

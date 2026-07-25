@@ -350,14 +350,23 @@ paths:
                 customRetentionDays: { type: integer, nullable: true }
                 storageType: { type: string, enum: [local, nas, minio, s3] }
       responses:
-        "200": { description: OK }
+        "200":
+          description: Policy đã lưu và đang có hiệu lực
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RecordingPolicy" }
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
-        "404": { $ref: "#/components/responses/NotFound" }
+        "404":
+          description: >
+            Camera chưa được đăng ký. Gọi `PUT /cameras/{cameraId}` trước —
+            policy tham chiếu tới camera đã tồn tại.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "501":
           description: >
-            `mode` là `motion` hoặc `schedule` — policy được lưu nhưng chưa triển
-            khai trong MVP.
+            `mode` là `motion` hoặc `schedule` — policy ĐƯỢC LƯU (và `expiresAt`
+            của recording cũ đã tính lại) nhưng chế độ chưa triển khai trong MVP:
+            camera sẽ không ghi. `details.policy` chứa policy vừa lưu.
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
 
 components:
@@ -405,6 +414,34 @@ components:
           type: object
           additionalProperties: true
           nullable: true
+
+    RecordingPolicy:
+      type: object
+      properties:
+        cameraId: { $ref: "#/components/schemas/CameraId" }
+        mode: { type: string, enum: [continuous, event, motion, schedule] }
+        retentionDays: { type: integer, enum: [7, 15, 30], nullable: true }
+        customRetentionDays: { type: integer, nullable: true }
+        effectiveRetentionDays:
+          type: integer
+          description: >
+            Số ngày THỰC SỰ dùng để tính `expiresAt`. `customRetentionDays` thắng
+            khi cả hai cùng được gửi.
+        storageType:
+          type: string
+          enum: [local, nas, minio, s3]
+          description: Ý ĐỊNH lưu trữ do Control Plane đặt
+        actualStorageType:
+          type: string
+          enum: [local]
+          description: >
+            Nơi byte THỰC SỰ nằm. Luôn `local` trong MVP — lệch với `storageType`
+            nghĩa là dữ liệu không ở nơi Control Plane nghĩ.
+        recordingsRecomputed:
+          type: integer
+          format: int64
+          description: Số recording đã có được tính lại `expiresAt` trong cùng transaction
+        updatedAt: { type: string, format: date-time }
 
     TimeRange:
       type: object

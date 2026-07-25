@@ -28,16 +28,26 @@ type EventFunc func(name, cameraID string, data map[string]any)
 // atomic vì reconciler ghi từ goroutine riêng còn handler metrics (P7) đọc từ
 // goroutine HTTP. Dùng int64 trần thì -race chỉ im lặng cho tới khi có người đọc.
 type Stats struct {
-	SkippedTicks atomic.Int64 // chu kỳ bỏ qua vì lỗi đọc DB hoặc MediaMTX
-	PathsCreated atomic.Int64
-	PathsUpdated atomic.Int64
-	PathsDeleted atomic.Int64
+	SkippedTicks  atomic.Int64 // chu kỳ bỏ qua vì lỗi đọc DB hoặc MediaMTX
+	PathsCreated  atomic.Int64
+	PathsUpdated  atomic.Int64
+	PathsDeleted  atomic.Int64
+	RecordToggled atomic.Int64 // số lần đưa cờ record về đúng policy
+}
+
+// RecordStateSource cho biết camera nào cần bật ghi.
+//
+// Interface chứ không phải repo cụ thể: gateway không được biết luật "mode nào
+// thì ghi" — đó là của package recording. Ở đây chỉ cần một map ext_id → bool.
+type RecordStateSource interface {
+	RecordEnabledByCamera(ctx context.Context) (map[string]bool, error)
 }
 
 // Reconciler giữ cấu hình MediaMTX khớp với bảng cameras và theo dõi liveness.
 type Reconciler struct {
 	client   *Client
 	cameras  *metadata.CamerasRepo
+	records  RecordStateSource
 	liveness *Liveness
 	orphans  *orphanTracker
 	emit     EventFunc
@@ -45,11 +55,12 @@ type Reconciler struct {
 	Stats Stats
 }
 
-// NewReconciler tạo reconciler.
-func NewReconciler(c *Client, cams *metadata.CamerasRepo, emit EventFunc) *Reconciler {
+// NewReconciler tạo reconciler. records nil = không camera nào ghi.
+func NewReconciler(c *Client, cams *metadata.CamerasRepo, records RecordStateSource, emit EventFunc) *Reconciler {
 	return &Reconciler{
 		client:   c,
 		cameras:  cams,
+		records:  records,
 		liveness: NewLiveness(),
 		orphans:  newOrphanTracker(),
 		emit:     emit,
@@ -129,36 +140,53 @@ func (r *Reconciler) tick(ctx context.Context) {
 		return
 	}
 
+	// Cùng nguyên tắc bỏ chu kỳ: đọc policy hỏng mà vẫn chạy tiếp thì mọi camera
+	// bị coi là "không ghi" và reconciler sẽ TẮT recording trên toàn hệ thống chỉ
+	// vì Postgres chớp một nhịp.
+	recordWanted := map[string]bool{}
+	if r.records != nil {
+		recordWanted, err = r.records.RecordEnabledByCamera(ctx)
+		if err != nil {
+			r.Stats.SkippedTicks.Add(1)
+			slog.Warn("bỏ qua chu kỳ đối chiếu: không đọc được recording policy", "err", err)
+			return
+		}
+	}
+
 	readyByPath := make(map[string]bool, len(runtime))
 	for _, s := range runtime {
 		readyByPath[s.Name] = s.Ready
 	}
-	sourceByPath := make(map[string]string, len(configured))
+	configByPath := make(map[string]ConfiguredPath, len(configured))
 	for _, p := range configured {
-		sourceByPath[p.Name] = p.Source
+		configByPath[p.Name] = p
 	}
 
 	wanted := make(map[string]bool, len(cams))
 	for _, cam := range cams {
 		path := PathName(cam.ExtID)
 		wanted[path] = true
+		record := recordWanted[cam.ExtID]
 
-		currentSource, exists := sourceByPath[path]
+		current, exists := configByPath[path]
 		switch {
 		case !exists:
-			r.createPath(ctx, cam, path)
+			r.createPath(ctx, cam, path, record)
 			// Path vừa tạo chưa thể ready. Ghi nhận là chưa sẵn sàng thay vì bỏ
 			// qua: nếu AddPath cứ thất bại, một camera từng online sẽ đứng mãi ở
 			// trạng thái online trong khi thực tế không stream gì.
 			r.observe(ctx, cam.ExtID, false)
 
-		case currentSource != cam.StreamURL:
+		case current.Source != cam.StreamURL:
 			// Control Plane đổi IP hoặc xoay credential camera. Không patch thì
 			// platform quay số cũ vĩnh viễn trong khi DB và API đều báo đã cập nhật.
 			r.patchSource(ctx, cam, path)
 			r.observe(ctx, cam.ExtID, false)
 
 		default:
+			if current.Record != record {
+				r.patchRecord(ctx, cam.ExtID, path, record)
+			}
 			r.observe(ctx, cam.ExtID, readyByPath[path])
 		}
 	}
@@ -167,9 +195,8 @@ func (r *Reconciler) tick(ctx context.Context) {
 }
 
 // createPath tạo path còn thiếu trong MediaMTX.
-func (r *Reconciler) createPath(ctx context.Context, cam metadata.Camera, path string) {
+func (r *Reconciler) createPath(ctx context.Context, cam metadata.Camera, path string, record bool) {
 	alwaysOn := false // sourceOnDemand=false: giữ kết nối thường trực
-	record := false   // recording do Phase 3 bật theo policy
 	cfg := PathConfig{
 		Source:         cam.StreamURL,
 		SourceOnDemand: &alwaysOn,
@@ -197,6 +224,24 @@ func (r *Reconciler) patchSource(ctx context.Context, cam metadata.Camera, path 
 	r.Stats.PathsUpdated.Add(1)
 	slog.Info("đã cập nhật nguồn MediaMTX path",
 		"camera_id", cam.ExtID, "path", path, "stream_url", redact.Sanitize(cam.StreamURL))
+}
+
+// patchRecord đưa cờ ghi của path về đúng policy.
+//
+// Cần chạy mỗi chu kỳ chứ không chỉ lúc đổi policy: cấu hình path do control API
+// tạo không được MediaMTX ghi xuống file, nên sau một lần MediaMTX restart, path
+// được dựng lại theo pathDefaults (record: no) và camera ngừng ghi trong im lặng
+// — không lỗi, không event, chỉ là một lỗ hổng trong timeline phát hiện ra sau
+// nhiều ngày.
+func (r *Reconciler) patchRecord(ctx context.Context, extID, path string, record bool) {
+	if err := r.client.PatchPath(ctx, path, PathConfig{Record: &record}); err != nil {
+		slog.Error("cập nhật cờ record thất bại",
+			"camera_id", extID, "path", path, "record", record, "err", err)
+		return
+	}
+	r.Stats.RecordToggled.Add(1)
+	slog.Info("đã đồng bộ cờ record với policy",
+		"camera_id", extID, "path", path, "record", record)
 }
 
 // observe nạp trạng thái ready và phát event khi debounce công nhận đổi.

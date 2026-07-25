@@ -8,10 +8,11 @@ import (
 
 // PublicDeps là các phụ thuộc router public cần.
 type PublicDeps struct {
-	Verifier *auth.Verifier
-	Cameras  *CamerasHandler
-	Live     *LiveHandler
-	WS       http.HandlerFunc
+	Verifier          *auth.Verifier
+	Cameras           *CamerasHandler
+	Live              *LiveHandler
+	RecordingPolicies *RecordingPoliciesHandler
+	WS                http.HandlerFunc
 }
 
 // basePath là tiền tố của mọi route public.
@@ -30,6 +31,7 @@ func NewPublicMux(d PublicDeps) http.Handler {
 
 	mux.HandleFunc("PUT "+basePath+"/cameras/{cameraId}", d.Cameras.Upsert)
 	mux.HandleFunc("GET "+basePath+"/live/{cameraId}", d.Live.Get)
+	mux.HandleFunc("PUT "+basePath+"/recording-policies/{cameraId}", d.RecordingPolicies.Put)
 	mux.HandleFunc("GET "+basePath+"/ws", d.WS)
 
 	// Bắt mọi thứ còn lại để trả lỗi đúng định dạng contract thay vì trang 404
