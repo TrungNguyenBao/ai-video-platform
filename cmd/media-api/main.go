@@ -112,10 +112,9 @@ func run() error {
 	camerasRepo := metadata.NewCamerasRepo(db)
 	reconciler := gateway.NewReconciler(mtx, camerasRepo, hub.PublishFunc())
 
-	// Prime PHẢI chạy trước khi tạo path nào: nó chụp lại danh sách path do file
-	// cấu hình MediaMTX tạo ra, để reconciler không bao giờ xoá chúng.
-	if err := reconciler.Prime(ctx); err != nil {
-		return fmt.Errorf("preflight danh sách path MediaMTX: %w", err)
+	// Nạp trạng thái đã biết để restart không phát lại event cho mọi camera.
+	if err := reconciler.SeedFromDB(ctx); err != nil {
+		return fmt.Errorf("nạp trạng thái camera: %w", err)
 	}
 
 	reconcilerDone := make(chan struct{})

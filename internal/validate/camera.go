@@ -84,7 +84,7 @@ func StreamURL(raw string, allowlist []*net.IPNet) error {
 			return fmt.Errorf("streamUrl dùng hostname %q nhưng CAMERA_HOST_ALLOWLIST "+
 				"đang bật: hãy dùng địa chỉ IP để allowlist kiểm tra được", host)
 		}
-		return nil
+		return checkHostname(host)
 	}
 
 	if err := rejectDangerousIP(ip); err != nil {
@@ -99,6 +99,52 @@ func StreamURL(raw string, allowlist []*net.IPNet) error {
 		}
 	}
 	return fmt.Errorf("streamUrl trỏ tới %s, ngoài CAMERA_HOST_ALLOWLIST", ip)
+}
+
+// hostnameLabel là một nhãn DNS hợp lệ.
+var hostnameLabel = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$`)
+
+// blockedHostnames là các tên luôn phân giải về chính máy này.
+var blockedHostnames = map[string]bool{
+	"localhost":       true,
+	"localhost6":      true,
+	"ip6-localhost":   true,
+	"ip6-loopback":    true,
+	"metadata":        true,
+	"metadata.google": true,
+}
+
+// checkHostname chặn các dạng host không phải IP canonical nhưng vẫn phân giải
+// về loopback hoặc endpoint metadata.
+//
+// `net.ParseIP` chỉ nhận dạng dotted-quad và IPv6 chuẩn. Nhưng resolver của Go và
+// của glibc còn chấp nhận IP dạng thập phân (`2130706433`) và bát phân
+// (`0177.0.0.1`) — cả hai đều là 127.0.0.1. Nếu chỉ dựa vào ParseIP thì các dạng
+// đó rơi xuống nhánh hostname và lọt qua, biến lời hứa "loopback luôn bị chặn"
+// thành sai. `169.254.169.254` cũng tới được bằng `2852039166`.
+func checkHostname(host string) error {
+	lower := strings.ToLower(host)
+	if blockedHostnames[lower] || strings.HasSuffix(lower, ".localhost") {
+		return fmt.Errorf("streamUrl trỏ tới %q, tên này phân giải về chính máy này", host)
+	}
+
+	labels := strings.Split(strings.TrimSuffix(lower, "."), ".")
+	allNumeric := true
+	for _, l := range labels {
+		if !hostnameLabel.MatchString(l) {
+			return fmt.Errorf("streamUrl có host %q không phải hostname hợp lệ", host)
+		}
+		if strings.IndexFunc(l, func(r rune) bool { return r < '0' || r > '9' }) >= 0 {
+			allNumeric = false
+		}
+	}
+	if allNumeric {
+		// Hostname toàn chữ số không phải tên DNS thật — nó là IP viết dưới dạng
+		// thập phân hoặc bát phân. Không có camera hợp lệ nào cần dạng này.
+		return fmt.Errorf("streamUrl có host %q gồm toàn chữ số: đây là IP viết dạng "+
+			"thập phân/bát phân, hãy dùng dạng chấm bốn số", host)
+	}
+	return nil
 }
 
 // rejectDangerousIP chặn các dải luôn sai với một camera, kể cả khi allowlist rỗng.

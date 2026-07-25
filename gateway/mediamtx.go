@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 )
 
@@ -26,6 +27,38 @@ type PathConfig struct {
 	Source         string `json:"source,omitempty"`
 	SourceOnDemand *bool  `json:"sourceOnDemand,omitempty"`
 	Record         *bool  `json:"record,omitempty"`
+}
+
+// managedPrefix đánh dấu path do media-api tạo và sở hữu.
+//
+// Vì sao cần: media-api thêm path vào CẤU HÌNH của MediaMTX, nên sau khi restart
+// nó không phân biệt được path của chính mình với path do file cấu hình tạo ra.
+// Suy ra quyền sở hữu từ một lần chụp lúc khởi động là sai — với
+// `restart: unless-stopped`, lần chụp đó luôn chứa path của chính ta.
+//
+// Prefix khiến quyền sở hữu quyết định được từ mỗi tên path, không cần trạng thái
+// nào khác. Nó cũng loại bỏ khả năng một ext_id trùng tên với path trong file
+// cấu hình và âm thầm gắn camera vào nguồn của người khác.
+//
+// Quy ước: path trong deploy/mediamtx.yml KHÔNG BAO GIỜ được bắt đầu bằng "mp_".
+const managedPrefix = "mp_"
+
+// PathName trả về tên MediaMTX path cho một camera.
+func PathName(extID string) string { return managedPrefix + extID }
+
+// ExtIDFromPath tách ext_id khỏi tên path; ok=false nếu path không do ta quản.
+func ExtIDFromPath(pathName string) (string, bool) {
+	rest, ok := strings.CutPrefix(pathName, managedPrefix)
+	if !ok || rest == "" {
+		return "", false
+	}
+	return rest, true
+}
+
+// ConfiguredPath là cấu hình đã lưu của một path (khác với trạng thái runtime).
+type ConfiguredPath struct {
+	Name   string `json:"name"`
+	Source string `json:"source"`
 }
 
 // PathState là trạng thái runtime của một path.
@@ -72,25 +105,18 @@ func (c *Client) ListPaths(ctx context.Context) ([]PathState, error) {
 	return out.Items, nil
 }
 
-// ListConfiguredPaths trả về tên các path có trong cấu hình.
+// ListConfiguredPaths trả về cấu hình đã lưu của mọi path.
 //
-// Reconciler gọi hàm này MỘT LẦN lúc khởi động để chụp lại danh sách path do file
-// config tạo ra. Những path đó không bao giờ được xoá — chúng không thuộc quyền
-// quản của media-api, và xoá chúng sẽ tạo vòng lặp đánh nhau với file cấu hình.
-func (c *Client) ListConfiguredPaths(ctx context.Context) ([]string, error) {
+// Reconciler cần `source` để phát hiện camera đã đổi stream_url — trạng thái
+// runtime (`/v3/paths/list`) không cho biết path đang được cấu hình trỏ đi đâu.
+func (c *Client) ListConfiguredPaths(ctx context.Context) ([]ConfiguredPath, error) {
 	var out struct {
-		Items []struct {
-			Name string `json:"name"`
-		} `json:"items"`
+		Items []ConfiguredPath `json:"items"`
 	}
 	if err := c.do(ctx, http.MethodGet, "/v3/config/paths/list", nil, &out); err != nil {
 		return nil, err
 	}
-	names := make([]string, 0, len(out.Items))
-	for _, i := range out.Items {
-		names = append(names, i.Name)
-	}
-	return names, nil
+	return out.Items, nil
 }
 
 // AddPath tạo path mới.

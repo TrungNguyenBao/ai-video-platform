@@ -3,10 +3,12 @@ package gateway
 import (
 	"context"
 	"log/slog"
+	"sync/atomic"
 	"time"
 
 	"github.com/ai-retail/ai-video-platform/internal/redact"
 	"github.com/ai-retail/ai-video-platform/metadata"
+	"github.com/ai-retail/ai-video-platform/websocket"
 )
 
 // reconcileInterval là chu kỳ đối chiếu DB với MediaMTX.
@@ -14,14 +16,22 @@ import (
 const reconcileInterval = 2 * time.Second
 
 // EventFunc phát một sự kiện hạ tầng.
-// Kiểu hàm chứ không phải interface để gateway không phải phụ thuộc package websocket.
+//
+// Kiểu hàm chứ không phải interface để reconciler không phụ thuộc vào hub cụ thể
+// (dễ test, dễ thay kênh phát). Vẫn import websocket cho danh sách tên event —
+// nhân bản chuỗi ở hai nơi thì đổi tên một hằng số sẽ âm thầm không đổi hợp đồng
+// trên dây.
 type EventFunc func(name, cameraID string, data map[string]any)
 
 // Stats là bộ đếm cho metrics và chẩn đoán.
+//
+// atomic vì reconciler ghi từ goroutine riêng còn handler metrics (P7) đọc từ
+// goroutine HTTP. Dùng int64 trần thì -race chỉ im lặng cho tới khi có người đọc.
 type Stats struct {
-	SkippedTicks int64 // số chu kỳ bỏ qua vì lỗi đọc DB hoặc MediaMTX
-	PathsCreated int64
-	PathsDeleted int64
+	SkippedTicks atomic.Int64 // chu kỳ bỏ qua vì lỗi đọc DB hoặc MediaMTX
+	PathsCreated atomic.Int64
+	PathsUpdated atomic.Int64
+	PathsDeleted atomic.Int64
 }
 
 // Reconciler giữ cấu hình MediaMTX khớp với bảng cameras và theo dõi liveness.
@@ -32,47 +42,47 @@ type Reconciler struct {
 	orphans  *orphanTracker
 	emit     EventFunc
 
-	// protected là các path có sẵn trong file cấu hình MediaMTX lúc khởi động.
-	// Chúng KHÔNG thuộc quyền quản của media-api và không bao giờ được xoá —
-	// xoá chúng tạo vòng lặp đánh nhau vô tận với file config.
-	protected map[string]bool
-
-	stats Stats
+	Stats Stats
 }
 
-// NewReconciler tạo reconciler. Gọi Prime trước khi Run.
+// NewReconciler tạo reconciler.
 func NewReconciler(c *Client, cams *metadata.CamerasRepo, emit EventFunc) *Reconciler {
 	return &Reconciler{
-		client:    c,
-		cameras:   cams,
-		liveness:  NewLiveness(),
-		orphans:   newOrphanTracker(),
-		emit:      emit,
-		protected: map[string]bool{},
+		client:   c,
+		cameras:  cams,
+		liveness: NewLiveness(),
+		orphans:  newOrphanTracker(),
+		emit:     emit,
 	}
 }
 
-// Prime chụp lại danh sách path do file cấu hình tạo ra.
+// SeedFromDB nạp trạng thái đã biết từ cameras.last_state.
 //
-// Phải chạy TRƯỚC khi media-api tạo path nào, nếu không path của chính ta sẽ bị
-// đánh dấu protected và không bao giờ dọn được.
-func (r *Reconciler) Prime(ctx context.Context) error {
-	names, err := r.client.ListConfiguredPaths(ctx)
+// Không có bước này, mỗi lần restart media-api sẽ phát lại một loạt event trạng
+// thái cho toàn bộ camera dù chẳng có gì thay đổi — Control Plane thấy 6 camera
+// cùng "đổi trạng thái" mỗi lần deploy.
+func (r *Reconciler) SeedFromDB(ctx context.Context) error {
+	cams, err := r.cameras.List(ctx)
 	if err != nil {
 		return err
 	}
-	for _, n := range names {
-		r.protected[n] = true
+	n := 0
+	for _, c := range cams {
+		switch c.LastState {
+		case metadata.CameraOnline:
+			r.liveness.Seed(c.ExtID, true)
+			n++
+		case metadata.CameraOffline:
+			r.liveness.Seed(c.ExtID, false)
+			n++
+		}
 	}
-	slog.Info("path từ file cấu hình sẽ không bị reconciler đụng tới", "paths", names)
+	slog.Info("nạp trạng thái camera từ DB", "seeded", n, "total", len(cams))
 	return nil
 }
 
 // Liveness cho phép bên ngoài đọc trạng thái đã công nhận.
 func (r *Reconciler) Liveness() *Liveness { return r.liveness }
-
-// Stats trả về bản sao bộ đếm.
-func (r *Reconciler) Stats() Stats { return r.stats }
 
 // Run chạy vòng đối chiếu cho tới khi ctx bị huỷ.
 func (r *Reconciler) Run(ctx context.Context) {
@@ -102,39 +112,62 @@ func (r *Reconciler) tick(ctx context.Context) {
 
 	cams, err := r.cameras.List(ctx)
 	if err != nil {
-		r.stats.SkippedTicks++
+		r.Stats.SkippedTicks.Add(1)
 		slog.Warn("bỏ qua chu kỳ đối chiếu: không đọc được cameras", "err", err)
 		return
 	}
-
-	states, err := r.client.ListPaths(ctx)
+	runtime, err := r.client.ListPaths(ctx)
 	if err != nil {
-		r.stats.SkippedTicks++
-		slog.Warn("bỏ qua chu kỳ đối chiếu: không đọc được path MediaMTX", "err", err)
+		r.Stats.SkippedTicks.Add(1)
+		slog.Warn("bỏ qua chu kỳ đối chiếu: không đọc được trạng thái path", "err", err)
+		return
+	}
+	configured, err := r.client.ListConfiguredPaths(ctx)
+	if err != nil {
+		r.Stats.SkippedTicks.Add(1)
+		slog.Warn("bỏ qua chu kỳ đối chiếu: không đọc được cấu hình path", "err", err)
 		return
 	}
 
-	byName := make(map[string]PathState, len(states))
-	for _, s := range states {
-		byName[s.Name] = s
+	readyByPath := make(map[string]bool, len(runtime))
+	for _, s := range runtime {
+		readyByPath[s.Name] = s.Ready
 	}
+	sourceByPath := make(map[string]string, len(configured))
+	for _, p := range configured {
+		sourceByPath[p.Name] = p.Source
+	}
+
 	wanted := make(map[string]bool, len(cams))
-
 	for _, cam := range cams {
-		wanted[cam.ExtID] = true
-		state, exists := byName[cam.ExtID]
-		if !exists {
-			r.createPath(ctx, cam)
-			continue
+		path := PathName(cam.ExtID)
+		wanted[path] = true
+
+		currentSource, exists := sourceByPath[path]
+		switch {
+		case !exists:
+			r.createPath(ctx, cam, path)
+			// Path vừa tạo chưa thể ready. Ghi nhận là chưa sẵn sàng thay vì bỏ
+			// qua: nếu AddPath cứ thất bại, một camera từng online sẽ đứng mãi ở
+			// trạng thái online trong khi thực tế không stream gì.
+			r.observe(ctx, cam.ExtID, false)
+
+		case currentSource != cam.StreamURL:
+			// Control Plane đổi IP hoặc xoay credential camera. Không patch thì
+			// platform quay số cũ vĩnh viễn trong khi DB và API đều báo đã cập nhật.
+			r.patchSource(ctx, cam, path)
+			r.observe(ctx, cam.ExtID, false)
+
+		default:
+			r.observe(ctx, cam.ExtID, readyByPath[path])
 		}
-		r.observe(ctx, cam.ExtID, state.Ready)
 	}
 
-	r.reapOrphans(ctx, byName, wanted)
+	r.reapOrphans(ctx, configured, wanted)
 }
 
 // createPath tạo path còn thiếu trong MediaMTX.
-func (r *Reconciler) createPath(ctx context.Context, cam metadata.Camera) {
+func (r *Reconciler) createPath(ctx context.Context, cam metadata.Camera, path string) {
 	alwaysOn := false // sourceOnDemand=false: giữ kết nối thường trực
 	record := false   // recording do Phase 3 bật theo policy
 	cfg := PathConfig{
@@ -142,14 +175,28 @@ func (r *Reconciler) createPath(ctx context.Context, cam metadata.Camera) {
 		SourceOnDemand: &alwaysOn,
 		Record:         &record,
 	}
-	if err := r.client.AddPath(ctx, cam.ExtID, cfg); err != nil {
+	if err := r.client.AddPath(ctx, path, cfg); err != nil {
 		slog.Error("tạo MediaMTX path thất bại",
-			"camera_id", cam.ExtID, "stream_url", redact.URL(cam.StreamURL), "err", err)
+			"camera_id", cam.ExtID, "path", path,
+			"stream_url", redact.Sanitize(cam.StreamURL), "err", err)
 		return
 	}
-	r.stats.PathsCreated++
+	r.Stats.PathsCreated.Add(1)
 	slog.Info("đã tạo MediaMTX path",
-		"camera_id", cam.ExtID, "stream_url", redact.URL(cam.StreamURL))
+		"camera_id", cam.ExtID, "path", path, "stream_url", redact.Sanitize(cam.StreamURL))
+}
+
+// patchSource cập nhật nguồn RTSP khi Control Plane đổi stream_url.
+func (r *Reconciler) patchSource(ctx context.Context, cam metadata.Camera, path string) {
+	if err := r.client.PatchPath(ctx, path, PathConfig{Source: cam.StreamURL}); err != nil {
+		slog.Error("cập nhật nguồn MediaMTX path thất bại",
+			"camera_id", cam.ExtID, "path", path,
+			"stream_url", redact.Sanitize(cam.StreamURL), "err", err)
+		return
+	}
+	r.Stats.PathsUpdated.Add(1)
+	slog.Info("đã cập nhật nguồn MediaMTX path",
+		"camera_id", cam.ExtID, "path", path, "stream_url", redact.Sanitize(cam.StreamURL))
 }
 
 // observe nạp trạng thái ready và phát event khi debounce công nhận đổi.
@@ -159,7 +206,7 @@ func (r *Reconciler) observe(ctx context.Context, extID string, ready bool) {
 		return
 	}
 
-	name, dbState := websocketEventFor(state)
+	name, dbState := eventForState(state)
 	now := time.Now().UTC()
 	if err := r.cameras.SetState(ctx, extID, dbState, now); err != nil {
 		// Ghi DB hỏng không được chặn việc phát event: Control Plane cần biết
@@ -170,35 +217,41 @@ func (r *Reconciler) observe(ctx context.Context, extID string, ready bool) {
 	slog.Info("camera đổi trạng thái", "camera_id", extID, "state", dbState)
 }
 
-// reapOrphans xoá path không còn camera tương ứng, sau khi đủ số tick vắng mặt.
-func (r *Reconciler) reapOrphans(ctx context.Context, existing map[string]PathState, wanted map[string]bool) {
-	for name := range existing {
-		if r.protected[name] {
+// reapOrphans xoá path do ta quản mà không còn camera tương ứng.
+//
+// CHỈ đụng tới path mang managedPrefix. Path từ file cấu hình MediaMTX không bao
+// giờ khớp prefix đó nên không cần danh sách bảo vệ riêng — và không có vòng lặp
+// đánh nhau khi ai đó thêm path vào file config lúc service đang chạy.
+func (r *Reconciler) reapOrphans(ctx context.Context, configured []ConfiguredPath, wanted map[string]bool) {
+	for _, p := range configured {
+		if _, managed := ExtIDFromPath(p.Name); !managed {
 			continue
 		}
-		if wanted[name] {
-			r.orphans.Present(name)
+		if wanted[p.Name] {
+			r.orphans.Present(p.Name)
 			continue
 		}
-		if !r.orphans.Absent(name) {
+		if !r.orphans.Absent(p.Name) {
 			continue
 		}
-		if err := r.client.DeletePath(ctx, name); err != nil {
-			slog.Error("xoá MediaMTX path thất bại", "path", name, "err", err)
+		if err := r.client.DeletePath(ctx, p.Name); err != nil {
+			slog.Error("xoá MediaMTX path thất bại", "path", p.Name, "err", err)
 			continue
 		}
-		r.orphans.Drop(name)
-		r.liveness.Forget(name)
-		r.stats.PathsDeleted++
+		r.orphans.Drop(p.Name)
+		if extID, ok := ExtIDFromPath(p.Name); ok {
+			r.liveness.Forget(extID)
+		}
+		r.Stats.PathsDeleted.Add(1)
 		slog.Info("đã xoá MediaMTX path mồ côi",
-			"path", name, "vang_mat_tick", orphanPathTicks)
+			"path", p.Name, "vang_mat_tick", orphanPathTicks)
 	}
 }
 
-// websocketEventFor ánh xạ trạng thái sang tên event và giá trị lưu DB.
-func websocketEventFor(ready bool) (string, metadata.CameraState) {
+// eventForState ánh xạ trạng thái sang tên event và giá trị lưu DB.
+func eventForState(ready bool) (string, metadata.CameraState) {
 	if ready {
-		return "stream.online", metadata.CameraOnline
+		return websocket.EventStreamOnline, metadata.CameraOnline
 	}
-	return "stream.offline", metadata.CameraOffline
+	return websocket.EventStreamOffline, metadata.CameraOffline
 }

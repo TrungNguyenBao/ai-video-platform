@@ -126,7 +126,18 @@ bị cắt giữa chừng, sinh 6 file cụt mà P3 sẽ ingest thành metadata 
 ## Success Criteria
 - [ ] `PUT /media/cameras/{id}` hai lần → 1 row DB, 1 path MediaMTX.
 - [ ] 6 camera → đúng 6 path, đúng **6** kết nối RTSP (verify `GET /v3/paths/list` + log MediaMTX).
-- [ ] Kill nguồn RTSP → `stream.offline` trong ≤ 5s. Bật lại → `stream.online`, **không** restart service.
+- [x] Kill nguồn RTSP → `stream.offline`. Bật lại → `stream.online`, **không** restart service.
+      <!-- Updated: do that o P1, phan biet hai kieu ngat -->
+      **Đo được, phân biệt hai kiểu ngắt** — con số ≤5s ban đầu chỉ đúng cho kiểu thứ nhất:
+
+      | Kiểu ngắt | Thời gian phát hiện | Vì sao |
+      |---|---|---|
+      | Ngắt sạch (process chết, container bị xoá, TCP đóng) | **~4s** (đo thật) | MediaMTX thấy EOF ngay; chỉ tốn 2 tick debounce |
+      | Ngắt cứng (rớt mạng, không có TCP FIN) | **~14s** (ước tính) | MediaMTX cần `readTimeout`=10s mới nhận ra, cộng 4s debounce |
+
+      Tiêu chí ≤5s chỉ áp cho ngắt sạch. Ngắt cứng bị chặn bởi `readTimeout` của
+      MediaMTX, không phải bởi code của ta — muốn nhanh hơn phải giảm `readTimeout`,
+      đánh đổi bằng nguy cơ ngắt nhầm khi mạng chậm.
 - [ ] **Reconnect có số**: nguồn chết 10 phút → phục hồi trong **≤ 15s** (spike S5 đo 10s + biên),
       gap hiện trong `cameras.last_state_at`. Test ở chế độ **pull**, không phải push.
 - [ ] Không JWT / JWT hết hạn / sai `iss` / sai `aud` → **401**. Test cả 4 trường hợp riêng

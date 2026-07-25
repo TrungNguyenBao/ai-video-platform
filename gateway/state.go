@@ -32,18 +32,23 @@ type Liveness struct {
 	mu sync.Mutex
 	// confirmed là trạng thái đã qua debounce.
 	confirmed map[string]bool
-	// seen đếm số tick liên tiếp quan sát được giá trị NGƯỢC với confirmed.
-	pending map[string]int
-	// known đánh dấu camera đã từng được quan sát, để phân biệt "chưa biết"
-	// với "biết là offline" — lần đầu tiên phải phát event, không debounce.
+	// pending theo dõi lần chuyển đang chờ đủ số tick.
+	pending map[string]pendingState
+	// known đánh dấu camera đã có trạng thái được công nhận.
 	known map[string]bool
+}
+
+// pendingState là giá trị đang chờ xác nhận và số tick liên tiếp đã quan sát được nó.
+type pendingState struct {
+	value bool
+	count int
 }
 
 // NewLiveness tạo bộ theo dõi rỗng.
 func NewLiveness() *Liveness {
 	return &Liveness{
 		confirmed: map[string]bool{},
-		pending:   map[string]int{},
+		pending:   map[string]pendingState{},
 		known:     map[string]bool{},
 	}
 }
@@ -51,33 +56,50 @@ func NewLiveness() *Liveness {
 // Observe nạp một lần quan sát và cho biết trạng thái có được công nhận đổi không.
 //
 // changed=true nghĩa là đã đủ tick liên tiếp; caller nên phát event và ghi DB.
+//
+// MỌI lần chuyển đều qua debounce, kể cả lần đầu tiên thấy camera. Chốt ngay ở
+// lần quan sát đầu nghe có vẻ tiết kiệm 4s, nhưng path vừa tạo luôn chưa ready
+// (kết nối RTSP chưa xong) — nên camera vừa đăng ký sẽ phát stream.offline rồi
+// stream.online vài giây sau, đúng kiểu nhiễu mà debounce sinh ra để chặn.
 func (l *Liveness) Observe(camera string, ready bool) (changed bool, state bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	// Lần đầu thấy camera này: chốt ngay, không debounce. Camera vừa đăng ký mà
-	// phải đợi 2 tick mới báo online là độ trễ vô ích.
-	if !l.known[camera] {
-		l.known[camera] = true
-		l.confirmed[camera] = ready
-		delete(l.pending, camera)
-		return true, ready
-	}
-
-	if l.confirmed[camera] == ready {
-		// Quan sát khớp trạng thái hiện tại — huỷ mọi lần chuyển đang chờ.
+	// Quan sát khớp trạng thái đã công nhận — huỷ mọi lần chuyển đang chờ.
+	if l.known[camera] && l.confirmed[camera] == ready {
 		delete(l.pending, camera)
 		return false, ready
 	}
 
-	l.pending[camera]++
-	if l.pending[camera] < stateDebounceTicks {
+	p, ok := l.pending[camera]
+	if !ok || p.value != ready {
+		p = pendingState{value: ready, count: 1}
+	} else {
+		p.count++
+	}
+	l.pending[camera] = p
+
+	if p.count < stateDebounceTicks {
 		return false, l.confirmed[camera]
 	}
 
 	l.confirmed[camera] = ready
+	l.known[camera] = true
 	delete(l.pending, camera)
 	return true, ready
+}
+
+// Seed nạp trạng thái đã biết trước (từ cameras.last_state lúc khởi động) mà
+// KHÔNG coi đó là một lần chuyển trạng thái.
+//
+// Không có bước này, mỗi lần restart media-api sẽ phát lại một loạt event cho
+// toàn bộ camera dù chẳng có gì thay đổi.
+func (l *Liveness) Seed(camera string, ready bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.known[camera] = true
+	l.confirmed[camera] = ready
+	delete(l.pending, camera)
 }
 
 // Forget xoá camera khỏi bộ theo dõi (khi camera bị gỡ đăng ký).

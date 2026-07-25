@@ -64,6 +64,38 @@ func TestStreamURL_RejectsDangerousIPsEvenWithoutAllowlist(t *testing.T) {
 	}
 }
 
+func TestStreamURL_RejectsNonCanonicalLoopbackForms(t *testing.T) {
+	// net.ParseIP chỉ nhận dotted-quad và IPv6 chuẩn, nhưng resolver của Go và
+	// glibc còn nhận IP thập phân và bát phân. Chỉ dựa vào ParseIP thì các dạng
+	// dưới đây rơi xuống nhánh hostname và lọt qua.
+	cases := []struct{ url, why string }{
+		{"rtsp://localhost:554/s", "localhost"},
+		{"rtsp://LOCALHOST:554/s", "localhost hoa"},
+		{"rtsp://foo.localhost:554/s", "hậu tố .localhost"},
+		{"rtsp://2130706433:554/s", "127.0.0.1 dạng thập phân"},
+		{"rtsp://0177.0.0.1/s", "127.0.0.1 dạng bát phân"},
+		{"rtsp://2852039166/s", "169.254.169.254 dạng thập phân"},
+	}
+	for _, c := range cases {
+		if err := StreamURL(c.url, nil); err == nil {
+			t.Errorf("StreamURL(%q) được chấp nhận — %s", c.url, c.why)
+		}
+	}
+}
+
+func TestStreamURL_StillAcceptsRealHostnames(t *testing.T) {
+	// Siết quá tay sẽ chặn cả camera đặt tên bằng DNS thật.
+	for _, u := range []string{
+		"rtsp://camera-01.lan:554/s",
+		"rtsp://cam.factory.internal/stream1",
+		"rtsp://nvr1:554/ch01",
+	} {
+		if err := StreamURL(u, nil); err != nil {
+			t.Errorf("StreamURL(%q) bị từ chối: %v", u, err)
+		}
+	}
+}
+
 func TestStreamURL_EnforcesAllowlist(t *testing.T) {
 	allow := []*net.IPNet{mustCIDR(t, "10.0.0.0/8"), mustCIDR(t, "192.168.1.0/24")}
 
